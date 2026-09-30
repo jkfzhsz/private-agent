@@ -15,6 +15,7 @@ from private_agent.tools.builtins.memory_search import MEMORY_SEARCH_TOOL
 from private_agent.tools.builtins.memory_save import MEMORY_SAVE_TOOL
 from private_agent.tools.builtins.monitor_tools import MONITOR_TOOLS
 from private_agent.tools.builtins.read_artifact import READ_ARTIFACT_TOOL
+from private_agent.tools.builtins.render_preview import RENDER_PREVIEW_TOOL
 from private_agent.tools.builtins.search_knowledge import SEARCH_KNOWLEDGE_TOOL
 from private_agent.tools.builtins.search_lessons import SEARCH_LESSONS_TOOL
 from private_agent.tools.builtins.system_capabilities import SYSTEM_CAPABILITIES_TOOL
@@ -35,6 +36,7 @@ __all__ = [
     "SEARCH_KNOWLEDGE_TOOL",
     "WEB_SEARCH_TOOL",
     "READ_ARTIFACT_TOOL",
+    "RENDER_PREVIEW_TOOL",
     "MONITOR_TOOLS",
     "SEARCH_LESSONS_TOOL",
     "EVOLUTION_TOOLS",
@@ -78,6 +80,9 @@ def register_all_builtins(registry: ToolRegistry) -> None:
     # Phase 1(2026-08-11): search_lessons 经验检索 —— 非内核, 模型主动调用
     # (与 memory_search 同模式: 历史经验不常驻, 任务相关时按需检索)。
     SEARCH_LESSONS_TOOL.is_kernel = False
+    # 2026-09-30(optim #10): render_preview 为文档核验类工具, 保持非内核下沉,
+    # 由 docx skill 依赖声明在文档任务装配时启用(不污染投资/健康场景工具池)。
+    RENDER_PREVIEW_TOOL.is_kernel = False
     tools = [
         CALCULATOR_TOOL,
         CODE_EXECUTION_TOOL,
@@ -92,6 +97,7 @@ def register_all_builtins(registry: ToolRegistry) -> None:
         MEMORY_SAVE_TOOL,
         SEARCH_LESSONS_TOOL,
         SYSTEM_CAPABILITIES_TOOL,
+        RENDER_PREVIEW_TOOL,
     ]
     for td in tools:
         registry.register_builtin(td.name, td)

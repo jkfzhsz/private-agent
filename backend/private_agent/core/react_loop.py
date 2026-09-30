@@ -25,6 +25,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import time
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -84,6 +85,92 @@ def _parse_assembly_marker(output: str) -> dict | None:
         return None
     marker = data.get("__mcp_assembly")
     return marker if isinstance(marker, dict) else None
+
+
+_RENDER_REF_RE = re.compile(r"\[渲染预览: (.*?) 路径: ([^\]]+)\]")
+
+
+def _inject_render_preview(
+    messages: list[dict], state: dict, workspace: str = ""
+) -> tuple[list[dict], bool]:
+    # 把最近一次 render_preview 产物注入为视觉输入(工具产物图片通道)。
+    #
+    # 2026-09-30(optim #10, 蒋先生反馈): "子瞻无法用视觉模型看自己截的图" 的
+    # 机制根因 —— _inject_image_urls 只处理 role=user 的图片引用, 工具自己产出
+    # 的 PNG 永远进不了模型视觉上下文。
+    #
+    # 设计要点(避免重蹈 2026-08-10 已修复的坑):
+    # - 只取最后一条 tool 消息里的最后一个渲染标记 -> 天然"最近 1 张";
+    # - 同一路径只注入一次(state["injected"] 去重);
+    # - 上一轮注入的图片消息本轮回收(content 降级为纯文本), 否则历史图片常驻
+    #   -> 后续纯文本轮次 require_vision=True, 被误切 vision 链。
+    injected: set = state.setdefault("injected", set())
+
+    # 1) 回收上一轮注入的视觉输入(防历史图片常驻)
+    prev = state.get("last_msg")
+    if prev is not None:
+        for m in messages:
+            if m is prev:
+                m["content"] = state.get("last_note", "[预览图已核验, 视觉输入已回收]")
+                break
+        state["last_msg"] = None
+
+    # 2) 只扫最后一条 tool 消息(即本轮刚产生的工具结果)
+    ref = None
+    for msg in reversed(messages):
+        if msg.get("role") != "tool":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            found = _RENDER_REF_RE.findall(content)
+            if found:
+                ref = found[-1]
+        break
+    if not ref:
+        return messages, False
+
+    name = ref[0].strip()
+    path = ref[1].strip()
+    if not os.path.isabs(path) and workspace:
+        path = os.path.join(workspace, path)
+    if path in injected or not os.path.exists(path):
+        return messages, False
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return messages, False
+    if len(data) > _MAX_IMAGE_BYTES:
+        return messages, False
+
+    import base64
+
+    ext = os.path.splitext(path)[1].lstrip(".").lower() or "png"
+    mime = {"jpg": "jpeg"}.get(ext, ext)
+    b64 = base64.b64encode(data).decode("ascii")
+    note = (
+        "【文档渲染预览】" + name + ": 这是你刚渲染出的文档实际排版效果。"
+        "请核验: 字号/行距是否统一、标题层级是否清晰、表格是否溢出页边、"
+        "图片是否变形、留白是否合理。注意: 你的编辑对象是源文档"
+        "(.docx/.xlsx/.pptx), 预览图只是它的镜像 —— 不要修改图片本身, "
+        "发现问题请下一轮回到源文档修改。"
+    )
+    new_msg = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": note},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/" + mime + ";base64," + b64},
+            },
+        ],
+    }
+    messages = list(messages) + [new_msg]
+    injected.add(path)
+    state["last_msg"] = new_msg
+    state["last_note"] = (
+        "[渲染预览 " + name + " 已核验, 视觉输入已回收(避免历史图片常驻)]"
+    )
+    return messages, True
 
 
 def _messages_contain_image(messages: list[dict]) -> bool:
@@ -276,6 +363,9 @@ class ReactLoop:
         # 0.5.1(2026-08-10 双链架构): vision_adapter 为多模态链, 发图语境
         # 自动切换; None 时保持旧行为(adapter 单链 + 全链兜底)。
         self._vision_adapter = vision_adapter
+        # 2026-09-30(optim #10): 渲染预览注入状态
+        # (injected=已注入路径去重集合, last_msg=上一轮注入消息引用用于回收)
+        self._render_state: dict = {}
         self._context_manager = context_manager
         self._adapter = adapter
         self._tools = tools
@@ -708,7 +798,15 @@ class ReactLoop:
             round_schemas = self._round_tool_schemas or self._tool_schemas
             # 多模态检测: 消息含图片内容时, FallbackChain 跳过纯文本模型,
             # 从首个多模态模型开始调用(避免逐个试纯文本模型 400 后才降级)
-            require_vision = _messages_contain_image(messages)
+            # 2026-09-30(optim #10, 蒋先生反馈): 工具产物图片注入通道 ——
+            # render_preview 生成的预览图此前无法进入视觉上下文, 模型"看不到
+            # 自己渲染的文档" -> 格式盲写。此处把渲染标记提升为 user 图片消息。
+            messages, _render_injected = _inject_render_preview(
+                messages, self._render_state, workspace=self._workspace_label
+            )
+            require_vision = (
+                _messages_contain_image(messages) or _render_injected
+            )
             # 0.5.3(2026-08-14 优化): 发图轮不传工具 schema。
             # GLM-4.6V-Flash 带 tools 时先尝试 code_execution 读图(而非直接
             # 看图) → 浪费一轮 + 触发 60s 权限确认超时。看图轮只做纯视觉
