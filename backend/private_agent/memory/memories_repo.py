@@ -101,6 +101,37 @@ class MemoriesRepo:
         )
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
+    async def get_session_extracted_contents(
+        self, session_id: int, limit: int = 15
+    ) -> list[str]:
+        """该会话已提取入库的记忆内容(2026-10-26 A2: 提取增量边界)。
+
+        背景: 同一会话多次提取时, 每次都面对几乎相同的对话历史 → 提取
+        模型反复产出同义记忆(10-25 sess 42693 六轮 7 次提取落库 78 条,
+        同一信息以 fact/preference/decision/todo 四类型重复)。把已入库
+        条目回填进提取 prompt, 要求只提取增量。
+
+        不过滤 is_active —— 已淘汰的记忆同样算"已提取过", 重复提取只会
+        复活噪声; 按 id 倒序取最近 N 条(老条目信息已被新条目覆盖)。
+
+        Args:
+            session_id: 会话 ID。
+            limit: 最大条数(默认 15, 控 prompt token 成本)。
+
+        Returns:
+            content 列表(最近优先)。
+        """
+        rows = await self._conn.fetch(
+            """
+            SELECT content FROM user_memories
+            WHERE source_session_id = $1
+            ORDER BY id DESC LIMIT $2
+            """,
+            session_id,
+            limit,
+        )
+        return [r["content"] or "" for r in rows]
+
     async def insert(self, memory: Memory) -> int:
         """插入单条记忆,返回 id。
 
@@ -282,9 +313,22 @@ class MemoriesRepo:
     async def deactivate_lowest(
         self, user_id: int, count: int
     ) -> list[Memory]:
-        """按 importance 升序淘汰指定数量的记忆(蓝图 §4.4 条件 1)。
+        """按"价值升序"淘汰指定数量的记忆(蓝图 §4.4 条件 1)。
 
         0.5.0 M3: 返回完整 Memory 列表(含 content/scope)供驱逐前归档。
+
+        **2026-10-11 修正: access_count 参与排序**。原排序
+        `importance ASC, last_accessed_at ASC` 完全**忽略访问次数** ——
+        实测后果: #11(acc=17)/#14(acc=14)/#13(acc=13) 三条被反复使用的高价值
+        经验, 因 importance 分别为 0.8/0.8/0.6 而排在淘汰队列前列, 一旦
+        超过 max_active_count 就会被优先挤掉。这是**淘汰规则误杀高价值记忆的
+        根因**(不是 `deactivate_expired`, 那条因阈值 0.3 低于全库最小
+        importance 0.5 而永不触发)。
+
+        修正后排序: `importance ASC, access_count ASC, last_accessed_at ASC`
+        —— 同 importance 下, 被使用过的优先保留; 仅在 importance 与
+        access_count 都相同时才比时间。这不改变 importance 的主导地位,
+        只是避免"高使用频次被低 importance 连累"。
 
         Args:
             user_id: 用户 ID。
@@ -300,7 +344,7 @@ class MemoriesRepo:
             WHERE id IN (
                 SELECT id FROM user_memories
                 WHERE user_id = $1 AND is_active = TRUE
-                ORDER BY importance ASC, last_accessed_at ASC
+                ORDER BY importance ASC, access_count ASC, last_accessed_at ASC
                 LIMIT $2
             )
             RETURNING id, user_id, type, content, importance, source_session_id,
@@ -388,6 +432,197 @@ class MemoriesRepo:
             ids,
         )
         return [self._row_to_memory(r) for r in rows]
+
+    # ── 2026-10-11 B-1: 写入期去重与语义合并 ─────────────────────────────
+
+    async def find_by_exact_content(
+        self, content: str, scope: str | None = None
+    ) -> list[Memory]:
+        """按归一化完全相同内容查已存在的活跃记忆(B-1 精确去重前置)。
+
+        2026-10-11 取证: 生产库存在 8 组共 20 行完全相同内容
+        (如"用户确定首选导师为曾松林" x5)—— 写入路径此前**无任何去重**,
+        hash 去重只在读路径 _rank_memories 里。
+
+        Args:
+            content: 待写入内容。
+            scope: 场景过滤(同内容跨场景视为不同记忆, 不去重)。
+
+        Returns:
+            命中的 Memory 列表(通常 0 或 1 条)。
+        """
+        norm = " ".join((content or "").lower().split())
+        if not norm:
+            return []
+        sql = (
+            "SELECT id, user_id, type, content, importance, source_session_id, "
+            "created_at, last_accessed_at, access_count, is_active, scope "
+            "FROM user_memories WHERE user_id = $1 AND is_active = TRUE "
+            "AND lower(btrim(regexp_replace(content, '\\s+', ' ', 'g'))) = $2"
+        )
+        params: list[Any] = [1, norm]
+        if scope:
+            sql += " AND scope = $3"
+            params.append(scope)
+        rows = await self._conn.fetch(sql, *params)
+        return [self._row_to_memory(r) for r in rows]
+
+    async def find_merge_candidates(
+        self,
+        content: str,
+        scope: str | None = None,
+        limit: int = 200,
+    ) -> list[Memory]:
+        """取可能与新记忆语义重叠的活跃记忆(B-1 语义合并候选集)。
+
+        取候选集而非在 SQL 里算相似度: 相似度算法在 Python 侧(字符 bigram
+        Jaccard), SQL 无法表达且会引入 pg_trgm 依赖。候选集按同 scope 全量
+        取(活跃量级 200 左右), 内存内比对。
+
+        Args:
+            content: 待写入内容。
+            scope: 场景过滤(优先同 scope; 传 None 时含 global)。
+            limit: 候选集上限。
+
+        Returns:
+            候选 Memory 列表(不含与新内容完全相同的行 —— 调用方已先行精确去重)。
+        """
+        norm = " ".join((content or "").lower().split())
+        if not norm:
+            return []
+        scopes = [scope] if scope else ["global"]
+        rows = await self._conn.fetch(
+            """
+            SELECT id, user_id, type, content, importance, source_session_id,
+                   created_at, last_accessed_at, access_count, is_active, scope
+            FROM user_memories
+            WHERE user_id = $1 AND is_active = TRUE AND scope = ANY($2::varchar[])
+            ORDER BY importance DESC, last_accessed_at DESC
+            LIMIT $3
+            """,
+            1,
+            scopes,
+            limit,
+        )
+        return [self._row_to_memory(r) for r in rows]
+
+    async def mark_repeat_access(self, memory_id: int) -> None:
+        """B-1 合并判定: 新表述信息量不低 → 不换 content, 仅累加访问计数。
+
+        语义: 该记忆被再次表述 = 又一次被用户确认, 强化其"活跃度"信号。
+        同时抬升 importance(封顶 1.0), 让它在注入排序中更靠前 —— 这正是
+        "信息单调不降"在排序层面的体现。
+
+        Args:
+            memory_id: 目标记忆 id。
+        """
+        await self._conn.execute(
+            """
+            UPDATE user_memories
+            SET access_count = access_count + 1,
+                last_accessed_at = now(),
+                importance = LEAST(1.0, importance + 0.02)
+            WHERE id = $1
+            """,
+            memory_id,
+        )
+
+    async def promote_content(
+        self, memory_id: int, new_content: str, new_importance: float | None = None
+    ) -> None:
+        """B-1 合并: 用信息量更大的新表述替换 content(替换前必须已归档快照)。
+
+        调用方(MemoryManager.insert_with_merge)负责先 archive_memories 存旧
+        快照, 本方法只负责更新 —— 保证"合并=信息单调不降"可追溯。
+
+        Args:
+            memory_id: 目标记忆 id。
+            new_content: 新表述(调用方保证 len(新) > len(旧))。
+            new_importance: 新 importance(缺省保留原值)。
+        """
+        if new_importance is None:
+            await self._conn.execute(
+                """
+                UPDATE user_memories
+                SET content = $2, access_count = access_count + 1,
+                    last_accessed_at = now()
+                WHERE id = $1
+                """,
+                memory_id,
+                new_content,
+            )
+        else:
+            await self._conn.execute(
+                """
+                UPDATE user_memories
+                SET content = $2, importance = GREATEST(importance, $3),
+                    access_count = access_count + 1, last_accessed_at = now()
+                WHERE id = $1
+                """,
+                memory_id,
+                new_content,
+                new_importance,
+            )
+
+    # ── 2026-10-11 B-2/B-3: 生命周期 ────────────────────────────────────
+
+    async def deactivate_todo_expired(
+        self, user_id: int = 1, ttl_days: int = 0
+    ) -> list[Memory]:
+        """B-2: 淘汰超过 TTL 的 todo 记忆(默认关闭, ttl_days=0 不触发)。
+
+        Args:
+            user_id: 用户 ID。
+            ttl_days: todo 存活天数(<=0 时直接返回空)。
+
+        Returns:
+            被淘汰的 Memory 列表(供归档)。
+        """
+        if ttl_days <= 0:
+            return []
+        rows = await self._conn.fetch(
+            """
+            UPDATE user_memories
+            SET is_active = FALSE
+            WHERE user_id = $1 AND is_active = TRUE AND type = 'todo'
+              AND created_at < now() - ($2 || ' days')::interval
+            RETURNING id, user_id, type, content, importance, source_session_id,
+                      created_at, last_accessed_at, access_count, is_active, scope
+            """,
+            user_id,
+            str(ttl_days),
+        )
+        return [self._row_to_memory(r) for r in rows]
+
+    async def deactivate_superseded(
+        self, memories: list[Memory], summaries: dict[int, str] | None = None
+    ) -> int:
+        """B-3: 将被新 decision 替代的旧 decision 置为 inactive 并归档。
+
+        调用方已判定"新表述含否定/替代标记且与旧条高度重叠"才传 id 进来,
+        本方法不做判定 —— 判定与执行分离, 便于测试。
+
+        Args:
+            memories: 被替代的旧记忆列表。
+            summaries: {memory_id: 摘要} 映射(缺省取 content 截断)。
+
+        Returns:
+            本次降级数。
+        """
+        if not memories:
+            return 0
+        ids = [m.id for m in memories if m.id is not None]
+        if not ids:
+            return 0
+        if summaries:
+            await self.archive_memories(memories, summaries)
+        else:
+            await self.archive_memories(memories)
+        await self._conn.execute(
+            "UPDATE user_memories SET is_active = FALSE WHERE id = ANY($1::bigint[])",
+            ids,
+        )
+        return len(ids)
 
     # ── 0.5.0 M3 B3: 巩固归档(user_memories_archive) ─────────────────────
 

@@ -44,6 +44,7 @@ class _MockRepo:
         self.active_count = 1
         self.deactivated: list[int] = []
         self.accessed: list[Memory] = []
+        self.todo_calls: list[tuple[int, int]] = []
 
     async def insert(self, memory: Memory) -> int:
         self.inserted.append(memory)
@@ -83,6 +84,12 @@ class _MockRepo:
 
     async def deactivate_expired(self, user_id: int, min_importance: float = 0.3,
                                   cutoff: datetime | None = None) -> list[Memory]:
+        return []
+
+    async def deactivate_todo_expired(self, user_id: int = 1,
+                                      ttl_days: int = 0) -> list[Memory]:
+        # 2026-10-26 A3: 记录调用, 供 evict_memories 接线测试断言
+        self.todo_calls.append((user_id, ttl_days))
         return []
 
     async def archive_memories(self, memories: list[Memory], summaries: dict | None = None) -> int:
@@ -270,6 +277,40 @@ def test_evict_memories_skips_when_under_limit(manager: MemoryManager, repo: _Mo
     assert total == 0
 
 
+# ── 2026-10-26 A3: todo 生命周期接线 ─────────────────────────────────────
+
+
+def test_evict_memories_applies_todo_ttl(repo: _MockRepo):
+    """A3: todo_ttl_days>0 时, 提取后的淘汰周期点会清理过期 todo。
+
+    生产背景: 10-25 提取风暴产出 28 条 todo(imp=0.5, 无完成态标记),
+    仅靠写入路径的 insert_with_merge 触发不够 —— 长期无新写入的会话
+    需要 evict_memories 这个周期点兜底。
+    """
+    mgr = MemoryManager(memories_repo=repo, todo_ttl_days=14)
+    asyncio_run(mgr.evict_memories())
+    assert repo.todo_calls == [(1, 14)]
+
+
+def test_evict_memories_skips_todo_ttl_when_disabled(repo: _MockRepo):
+    """A3 回滚路径: todo_ttl_days=0(默认) → 不调用, 行为与旧版一致。"""
+    mgr = MemoryManager(memories_repo=repo)
+    asyncio_run(mgr.evict_memories())
+    assert repo.todo_calls == []
+
+
+def test_evict_memories_todo_ttl_failure_is_isolated(repo: _MockRepo):
+    """A3 防御: todo 淘汰抛异常不阻断其余淘汰逻辑。"""
+    async def _boom(user_id: int = 1, ttl_days: int = 0):
+        raise RuntimeError("todo ttl failed")
+
+    repo.deactivate_todo_expired = _boom  # type: ignore[method-assign]
+    mgr = MemoryManager(memories_repo=repo, todo_ttl_days=14)
+    repo.active_count = 250  # 上限淘汰仍应生效
+    total = asyncio_run(mgr.evict_memories())
+    assert total > 0
+
+
 # ── _extract_and_evict (react_events) ───────────────────────────────────
 
 
@@ -386,6 +427,75 @@ def test_load_dialogue_window_uses_real_history():
     assert "用户:" in prompt and "助手:" in prompt
     # 占位符时代标记(无历史时的退化形态)不应出现在有历史的场景
     assert "无可用对话历史" not in prompt
+
+
+# ── 2026-10-26 A2: 提取 prompt 注入"已提取边界" ──────────────────────────
+#
+# 背景: 10-25 重复提取风暴(见 docs/maintenance-review-2026-10-26.md) 中,
+# 每次提取都面对几乎相同的对话历史 → 提取模型反复产出同义记忆, 语义近重复
+# 绕过 B-1 的 0.70 字面相似度阈值。A2 在 prompt 里附上该会话已入库的条目,
+# 要求只提取增量。
+
+
+class _BoundaryRepo(_DialogueRepo):
+    """带 get_session_extracted_contents 的 repo(模拟生产新增方法)。"""
+
+    def __init__(self, extracted: list[str] | None = None) -> None:
+        super().__init__()
+        self.extracted = extracted if extracted is not None else []
+
+    async def get_session_extracted_contents(
+        self, session_id: int, limit: int = 15
+    ) -> list[str]:
+        return self.extracted[:limit]
+
+
+def test_extract_prompt_includes_already_extracted_boundary():
+    """A2 核心: 已提取条目进 prompt, 且带"勿重复"指令。"""
+    repo = _BoundaryRepo(["用户全名蒋科锋", "注册编号以10520开头"])
+    adapter = _RecordingAdapter()
+    mgr = MemoryManager(memories_repo=repo, compress_adapter=adapter)
+    asyncio_run(mgr._extract_memories(session_id=1, current_turn=3))
+    prompt = adapter.prompts[0]
+    assert "用户全名蒋科锋" in prompt
+    assert "注册编号以10520开头" in prompt
+    assert "勿重复" in prompt
+
+
+def test_extract_prompt_boundary_empty_fallback():
+    """A2 无已提取记录 → 显式占位, 不出现"勿重复"误导。"""
+    repo = _BoundaryRepo([])
+    adapter = _RecordingAdapter()
+    mgr = MemoryManager(memories_repo=repo, compress_adapter=adapter)
+    asyncio_run(mgr._extract_memories(session_id=1, current_turn=3))
+    prompt = adapter.prompts[0]
+    assert "无提取记录" in prompt
+
+
+def test_extract_boundary_limits_entries_and_truncates():
+    """A2 边界条目受条数上限约束(控 token), 每条截断。"""
+    long_text = "很长的记忆内容" * 30  # 240 字, 应被截断到 80 字
+    repo = _BoundaryRepo([f"{i}-{long_text}" for i in range(30)])
+    adapter = _RecordingAdapter()
+    mgr = MemoryManager(memories_repo=repo, compress_adapter=adapter)
+    asyncio_run(mgr._extract_memories(session_id=1, current_turn=3))
+    prompt = adapter.prompts[0]
+    # 30 条输入只取前 15 条
+    assert "0-" in prompt
+    assert "14-" in prompt
+    assert "15-" not in prompt
+    # 每条截断到 80 字(240 字的原文不应整段出现)
+    assert long_text not in prompt
+
+
+def test_extract_boundary_repo_failure_does_not_break():
+    """A2 兼容: repo 无该方法(旧 mock / 早期版本) → 降级占位, 提取照常。"""
+    repo = _DialogueRepo()  # 无 get_session_extracted_contents
+    adapter = _RecordingAdapter()
+    mgr = MemoryManager(memories_repo=repo, compress_adapter=adapter)
+    asyncio_run(mgr._extract_memories(session_id=1, current_turn=3))
+    assert len(adapter.prompts) == 1
+    assert "无提取记录" in adapter.prompts[0]
 
 
 def test_load_dialogue_window_fallback_when_repo_lacks_method():

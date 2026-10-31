@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from typing import Any
+
 from private_agent.config import loader
 from private_agent.memory.memories_repo import MemoriesRepo
 from private_agent.storage import db
@@ -52,11 +54,11 @@ async def _memory_search_handler(args: dict) -> ToolResult:
 
     try:
         repo = MemoriesRepo(conn)
-        memories = await repo.get_top_active(
-            limit=max(top_k * 20, 200),  # 0.5.1 fix: 候选集扩大(原 top_k*3=15,
-            # 活跃记忆 >15 条时新记忆会被 importance 排序截断漏检)
-            scope=scope,
-        )
+        # 2026-10-11 A-5: 候选集改为「取全量活跃 → 按查询相关性排序」。
+        # 原实现按 importance 排序取前 N 条后再做子串匹配 —— 排序与查询
+        # 完全无关, 低 importance 的高相关记忆会被直接截断漏检。
+        # 全量活跃记忆量级 ~200, 内存内排序开销可忽略。
+        memories = await repo.get_top_active(limit=1000, scope=scope)
         # 0.5.1 fix(2026-08-13): 空格分词 OR 匹配(对齐 kb keyword_search)。
         # 原实现把含空格的多词 query 当连续子串匹配 → 中文多词查询必然 0 命中
         # ("记忆能写不能读"根因, 见 memory-kb-storage-诊断报告-2026-08-13)。
@@ -64,10 +66,17 @@ async def _memory_search_handler(args: dict) -> ToolResult:
         tokens = list(dict.fromkeys(t for t in query.split() if t.strip())) or [
             query
         ]
-        hits = [
-            m for m in memories
-            if any(t.lower() in (m.content or "").lower() for t in tokens)
-        ]
+        token_lc = [t.lower() for t in tokens]
+        scored: list[tuple[int, float, Any]] = []
+        for m in memories:
+            content_lc = (m.content or "").lower()
+            matched = sum(1 for t in token_lc if t in content_lc)
+            if matched == 0:
+                continue
+            # A-5: 相关性 = 命中 token 数; 同命中数再按 importance 排
+            scored.append((matched, float(m.importance), m))
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        hits = [m for _, _, m in scored]
         archived: list[dict] = []
         if include_archived:
             archived = await repo.search_archived(query, limit=top_k)
@@ -108,9 +117,16 @@ MEMORY_SEARCH_TOOL = ToolDef(
     name="memory_search",
     description=(
         "Search the user's long-term memories (preferences, facts, projects, "
-        "decisions). Use this when you need to recall what the user said or "
-        "decided before — especially global context not injected by default "
-        "(ongoing projects, historical preferences). Optional scope filter "
+        "decisions). "
+        "WHEN TO CALL (do not skip): (1) the user refers to the past — "
+        "'之前/上次/以前/我说过/我的偏好/我决定过/还记得'; "
+        "(2) the question depends on the user's personal background — research "
+        "direction, delivery preferences, tech stack, portfolio, writing style; "
+        "(3) you are unsure whether the user has already stated a preference — "
+        "check before asking them again. "
+        "If nothing relevant is found, say so honestly ('no matching memory "
+        "found') — never fabricate or infer a memory. "
+        "Optional scope filter "
         "(global/office/data_analysis/frontend_design); include_archived=true "
         "also searches consolidated/archived memories."
     ),

@@ -375,6 +375,25 @@ def _build_memory_manager(conn, cfg):
         archive_before_evict=bool(
             cfg.get("memory", {}).get("archive_before_evict", True)
         ),
+        # ── 2026-10-11 记忆召回升级(A/B 档) ──────────────────────────
+        # 类默认全为 0/关闭; 是否启用由 config.yaml 决定, 改配置即回滚。
+        # 阈值校准依据 docs/next-phase-plan-2026-10-11-memory-recall-upgrade.md §二
+        inject_diversity_cap=int(
+            cfg.get("memory", {}).get("inject_diversity_cap", 0) or 0
+        ),
+        inject_diversity_threshold=float(
+            cfg.get("memory", {}).get("inject_diversity_threshold", 0.55) or 0.55
+        ),
+        recall_per_turn_limit=int(
+            (cfg.get("memory", {}).get("recall") or {}).get("per_turn_limit", 3) or 3
+        ),
+        merge_similarity_threshold=float(
+            cfg.get("memory", {}).get("merge_similarity_threshold", 0.0) or 0.0
+        ),
+        todo_ttl_days=int(cfg.get("memory", {}).get("todo_ttl_days", 0) or 0),
+        supersede_threshold=float(
+            cfg.get("memory", {}).get("supersede_threshold", 0.0) or 0.0
+        ),
     )
 
 
@@ -387,6 +406,18 @@ async def _session_end_memory_extract(conn, session_id: int) -> None:
     触发守卫: 距上次间隔提取的尾部轮次 ≥ 2 才提取 —— 1 轮短会话
     (office 的主体形态)提取价值低、且每会话一次 LLM 调用成本高;
     尾部 0/1 轮说明刚在 8 的倍数轮提取过或几乎无新内容。
+
+    2026-10-26 A1 幂等守卫(生产取证: 10-25 sess 42693 六轮会话 46 分钟
+    内触发 7 次全量提取、落库 78 条近重复记忆):
+    原守卫只有 `max_turn % interval < 2` —— 长轮次期间前端 WS 周期断连
+    重连时 max_turn 未推进, 该判据恒为假 → 每次断连都全量提取同一段
+    对话, 提取模型反复产出同义记忆(语义近重复绕过 B-1 的 0.70 阈值)。
+    新增两道守卫(叠加在原守卫之后, 零回归):
+      ① 无新增轮次: max_turn - 上次提取时 turn < 2 → 跳过;
+      ② 冷却期: 距上次提取 < memory.extract_cooldown_minutes(默认 30)
+         → 跳过, 防同一段对话在短时间内被反复提取。
+    判定用 SQL 计算时间差(EXTRACT EPOCH now()-created_at), 避免
+    created_at 时区/naive 类型差异。
 
     失败静默(记日志), 不影响断连主流程。
     """
@@ -412,6 +443,32 @@ async def _session_end_memory_extract(conn, session_id: int) -> None:
         )
         if max_turn % max(1, interval) < 2:
             return
+
+        # A1: 幂等守卫 —— 上次成功提取的轮次与时间(无记录则放行)
+        cooldown_minutes = float(
+            cfg.get("memory", {}).get("extract_cooldown_minutes", 30) or 0
+        )
+        try:
+            last = await conn.fetchrow(
+                "SELECT turn, "
+                "EXTRACT(EPOCH FROM (now() - created_at)) AS age_sec "
+                "FROM react_events "
+                "WHERE session_id = $1 AND event_type = 'memory_extracted' "
+                "ORDER BY id DESC LIMIT 1",
+                session_id,
+            )
+        except Exception:  # noqa: BLE001 - 查询失败降级为放行(不阻断提取)
+            last = None
+        if last is not None:
+            last_turn = int(last["turn"] or 0)
+            if max_turn - last_turn < 2:
+                # 无新增轮次(断连重连原场景) → 跳过
+                return
+            age_sec = float(last["age_sec"] or 0)
+            if cooldown_minutes > 0 and age_sec < cooldown_minutes * 60:
+                # 冷却期内(同一段对话被反复提取) → 跳过
+                return
+
         mgr = _build_memory_manager(conn, cfg)
         await mgr.on_session_end(
             session_id=session_id,

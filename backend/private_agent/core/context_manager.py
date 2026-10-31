@@ -186,8 +186,15 @@ class ContextManager:
 
         0.5.0 M3 B1: 会话启动先聚合并注入用户画像(全局偏好/工具/风格),
         画像常驻头部(高频偏好不再逐条碎片注入);再注入记忆。
+
+        **2026-10-12 F-1**: 新增幂等守卫。F-1 修正后 `ensure_initial`
+        会对"Frozen Zone 已存在"的会话也调用本方法, 需自行防止重复注入 ——
+        以 Stable Zone 是否已有 `[User Memories]` 块为判据。
         """
         if self._memory_manager is None:
+            return
+        # F-1 幂等守卫: DB 层判据(内存每次被 ensure_initial 置空, 不可用)
+        if await self._stable_block_exists(conn, "[User Memories]"):
             return
         # 0.5.0 M3 B1: 画像聚合注入(全局偏好常驻, 会话启动聚合一次)
         try:
@@ -240,7 +247,14 @@ class ContextManager:
             "stable",
         )
         self.stable_zone.messages = [
-            {"role": "user", "content": memories_text, "msg_id": msg_id}
+            {
+                "role": "user",
+                "content": memories_text,
+                "msg_id": msg_id,
+                # 2026-10-11 A-1: 记录本条包含的记忆 id, 供 react_loop 每轮
+                # 召回去重(避免每轮重复注入开场已给的那批)
+                "memory_ids": [m.id for m in memories if m.id is not None],
+            }
         ]
         # 0.5.1 A-1: 注入审计(记忆进模型视野)
         await self._emit_context_injected(
@@ -258,10 +272,15 @@ class ContextManager:
         - 注入预算: 最多 max_lessons 条, 总 token ≤ max_tokens(修订 4),
           按 importance 降序(EvolutionRepo.search_by_scope 已排序)
 
+        **2026-10-12 F-1**: 新增幂等守卫(同 `_inject_memories`, 理由见该方法)。
+
         Args:
             conn: Postgres 连接。
         """
         if self._evolution_repo is None or not self.scene:
+            return
+        # F-1 幂等守卫: DB 层判据(同 _inject_memories)
+        if await self._stable_block_exists(conn, "[历史经验]"):
             return
         try:
             from private_agent.skills.evolution_repo import _SCOPE_CATEGORY_MAP
@@ -387,19 +406,94 @@ class ContextManager:
             and not m.get("compressed")
         )
 
+    async def _stable_block_exists(
+        self, conn: "asyncpg.Connection", marker: str
+    ) -> bool:
+        """F-1(2026-10-12): 判断 **DB** 中本会话是否已有指定标记块。
+
+        为何必须查 DB 而非只查内存: `ensure_initial` 开头会把
+        `stable_zone.messages` 置空(为 reload 铺路), 故内存判据在每次调用
+        开始时必然为空 —— 内存守卫等于没有守卫, 会导致**每轮 user_message
+        都 INSERT 一条 stable 记忆行**, 随轮次累积撑爆上下文。
+
+        幂等的真实判据必须是 "DB 里这个 session 注入过没有"。
+
+        ⚠️ 裁决说明: 修复前 `ensure_initial` 在 frozen 存在时直接 return,
+        所以生产历史里每个会话的记忆块恒为 1 条(实测 24 行/24 会话);
+        F-1 让注入恢复后, 若不加此守卫, 会从 1 条变成 N 条。
+
+        Args:
+            conn: Postgres 连接。
+            marker: 块标记(如 `"[User Memories]"` / `"[历史经验]"`)。
+
+        Returns:
+            DB 中已存在该块时 True。
+        """
+        if not marker:
+            return False
+        row = await conn.fetchrow(
+            """
+            SELECT 1 FROM messages
+            WHERE session_id = $1 AND zone = 'stable'
+              AND content LIKE '%' || $2 || '%'
+            LIMIT 1
+            """,
+            self.session_id,
+            marker,
+        )
+        return row is not None
+
+    def _has_stable_block(self, marker: str) -> bool:
+        """F-1(2026-10-12): 判断 Stable Zone 是否已含指定标记块。
+
+        供各 `_inject_*` 方法做**自身**幂等守卫。F-1 修正后
+        `ensure_initial` 会对"Frozen Zone 已存在"的会话也执行注入,若各
+        方法无守卫, 同一 session 多次 user_message 会重复注入并重复
+        INSERT messages 行。
+
+        判据: Stable Zone 中任一消息的 content **包含** marker。
+
+        ⚠️ **不能用 startswith** —— `memories_text` 由 `blocks` 拼接而成,
+        顺序是 `[User Profile]` 在前、`[User Memories]` 在后, 故整块内容
+        **以 `[User Profile]` 开头**; 用 startswith("[User Memories]")
+        判据永远为False, 幂等守卫会静默失效(10-12 实施时踩过此坑)。
+
+        Args:
+            marker: 块标记(如 `"[User Memories]"` / `"[历史经验]"`)。
+
+        Returns:
+            已存在该块时 True。
+        """
+        if not marker:
+            return False
+        for msg in self.stable_zone.messages:
+            content = msg.get("content") or ""
+            if marker in content:
+                return True
+        return False
+
     async def ensure_initial(self, conn: "asyncpg.Connection") -> None:
         """幂等启动构建(蓝图 §3.3 + spec AC-3)。
 
-        若 Frozen Zone 已存在则跳过 INSERT,仅从 DB reload Frozen Zone 到内存
-        (保证 adapter.chat 能拿到 system prompt);否则调用 build_initial
-        并注入用户记忆(§4.5)。
+        **2026-10-12 F-1 修正(主因修复)**:
 
-        用于多次 user_message 场景(同一 session_id 复用),避免重复 INSERT
-        Frozen Zone 行(违反 spec AC-3 "会话启动后 messages 表有 Frozen Zone"
-        的单条语义)。
+        原实现在 Frozen Zone 已存在时直接 `return`, 把"跳过重复 INSERT
+        Frozen Zone 行"错误地等同于"跳过全部初始化" —— 导致
+        `_inject_memories` / `_inject_lessons` / `_inject_auto_retrieve_kb`
+        **三者全部被跳过**。
 
-        M1 简化:仅 reload Frozen Zone,不 reload Stable/Active 历史消息
-        (M1-b/M2 补完整 reload 与压缩)。
+        实际后果(生产取证): `context_injected.source='stable_memory'` 事件
+        **自 2026-09-30 起完全消失**(最后出现 session 105 @09-30 14:10),
+        10-01 之后的会话**全部为 0 次**。即开场记忆注入、全局画像、场景
+        经验注入**全部失效**, 模型视野里只剩每轮召回。
+
+        修正: **拆分幂等粒度** —— Frozen Zone 已存在时仅跳过
+        `build_initial`, 仍执行三个注入方法; 每个注入方法**各自**负责
+        幂等(检查 Stable Zone 是否已有对应标记块), 保证:
+        - 重复调用 `ensure_initial` 不会产生重复注入
+        - 会话续聊(同一 session_id 多次 user_message)仍能补齐注入
+
+        Frozen Zone hash 校验(B1 P1-4)行为不变, 仍在 reload 后执行。
 
         Args:
             conn: Postgres 连接。
@@ -431,8 +525,12 @@ class ContextManager:
                             f"frozen_hash mismatch: db={db_hash[:8]}... "
                             f"computed={computed[:8]}..."
                         )
-            return
-        await self.build_initial(conn)
+            # F-1: Frozen Zone 已 reload, 但**注入仍要执行**。
+            # 三个注入方法各自幂等(见各自方法开头的守卫), 此处只跳过
+            # build_initial(避免重复 INSERT frozen 行)。
+        else:
+            await self.build_initial(conn)
+        # 以下三项无论 Frozen Zone 是否已存在都要执行 —— 这正是 F-1 的核心
         await self._inject_memories(conn)
         await self._inject_lessons(conn)
         # 0.5.0 M2: 场景 KB 自动检索(auto_retrieve 打开时, 会话启动注入

@@ -259,3 +259,71 @@ async def test_get_by_ids_empty(repo: MemoriesRepo):
     """get_by_ids 空列表返回空列表。"""
     result = await repo.get_by_ids([])
     assert result == []
+
+
+# ── 2026-10-26 A2: get_session_extracted_contents ──────────────────────
+
+
+async def test_get_session_extracted_contents_returns_newest_first(
+    repo: MemoriesRepo, sample_session: int,
+):
+    """A2: 已提取内容按 id 倒序(最近优先), 供提取 prompt 做增量边界。"""
+    await repo.batch_insert([
+        Memory(type="fact", content=f"记忆条目{i}", importance=0.5,
+               source_session_id=sample_session)
+        for i in range(3)
+    ])
+    contents = await repo.get_session_extracted_contents(sample_session)
+    assert contents == ["记忆条目2", "记忆条目1", "记忆条目0"]
+
+
+async def test_get_session_extracted_contents_respects_limit(
+    repo: MemoriesRepo, sample_session: int,
+):
+    """A2: limit 生效(控 prompt token); 超出部分不返回。"""
+    await repo.batch_insert([
+        Memory(type="fact", content=f"c{i}", importance=0.5,
+               source_session_id=sample_session)
+        for i in range(20)
+    ])
+    contents = await repo.get_session_extracted_contents(
+        sample_session, limit=5
+    )
+    assert len(contents) == 5
+    assert contents[0] == "c19"
+
+
+async def test_get_session_extracted_contents_includes_inactive(
+    repo: MemoriesRepo, sample_session: int,
+):
+    """A2: 已淘汰(is_active=FALSE)的记忆同样算"已提取过" —— 否则重复
+    提取会把噪声重新写活。"""
+    await repo.batch_insert([
+        Memory(type="fact", content="已淘汰条目", importance=0.5,
+               source_session_id=sample_session),
+    ])
+    await repo.deactivate_lowest(user_id=1, count=1)
+    contents = await repo.get_session_extracted_contents(sample_session)
+    assert "已淘汰条目" in contents
+
+
+async def test_get_session_extracted_contents_other_session_isolated(
+    repo: MemoriesRepo, sample_session: int, conn,
+):
+    """A2: 只返回本会话的记忆(边界不能跨会话串味)。"""
+    other = await conn.fetchval(
+        "INSERT INTO sessions (title) VALUES ('other') RETURNING id"
+    )
+    await repo.batch_insert([
+        Memory(type="fact", content="本会话", importance=0.5,
+               source_session_id=sample_session),
+        Memory(type="fact", content="别的会话", importance=0.5,
+               source_session_id=other),
+    ])
+    contents = await repo.get_session_extracted_contents(sample_session)
+    assert contents == ["本会话"]
+
+
+async def test_get_session_extracted_contents_empty(repo: MemoriesRepo):
+    """A2: 无记录返回空列表(_load_extracted_boundary 走占位分支)。"""
+    assert await repo.get_session_extracted_contents(99999) == []
