@@ -1405,6 +1405,8 @@ class TestToolLoopDetection:
         from private_agent.core.react_loop import ReactLoop
         loop = ReactLoop.__new__(ReactLoop)
         loop._tool_call_trace = []
+        # 2026-10-27(A1): 结果指纹容器 —— __new__ 绕过 __init__, 需手动补
+        loop._recent_results = {}
         loop._loop_same_args_threshold = 3
         loop._loop_same_tool_threshold = 5
         return loop
@@ -1415,11 +1417,8 @@ class TestToolLoopDetection:
         result = None
         for i in range(8):
             args = {"content": f"持仓: 股票{i} 市值 {i * 1000}", "scope": "data_analysis"}
+            # detect 内部自行 append(trace_key 用完整参数 sha1, 不截断)
             result = d._detect_tool_loop("memory_save", args)
-            import json as _json
-            d._tool_call_trace.append(
-                f"memory_save:{_json.dumps(args, sort_keys=True, ensure_ascii=False)[:200]}"
-            )
         assert result is None
 
     def test_same_args_repeated_is_loop(self):
@@ -1428,10 +1427,6 @@ class TestToolLoopDetection:
         result = None
         for _ in range(4):
             result = d._detect_tool_loop("memory_save", args)
-            import json as _json
-            d._tool_call_trace.append(
-                f"memory_save:{_json.dumps(args, sort_keys=True, ensure_ascii=False)[:200]}"
-            )
         assert result == "same_args"
 
     def test_same_tool_few_arg_variants_is_loop(self):
@@ -1439,12 +1434,8 @@ class TestToolLoopDetection:
         d = self._detector()
         args_list = [{"content": f"重试{i % 2}", "scope": "global"} for i in range(6)]
         result = None
-        import json as _json
         for a in args_list:
             result = d._detect_tool_loop("web_search", a)
-            d._tool_call_trace.append(
-                f"web_search:{_json.dumps(a, sort_keys=True, ensure_ascii=False)[:200]}"
-            )
         assert result is not None
 
 

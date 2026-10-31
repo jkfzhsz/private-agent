@@ -45,6 +45,26 @@ _VALID_EVENT_TYPES = frozenset(
 )
 
 
+def sanitize_payload_json(payload: dict[str, Any]) -> str:
+    """把事件 payload 序列化为 jsonb 文本, 并清洗 Postgres 不接受的 NUL。
+
+    2026-09-30(D-1): Postgres 的 text/jsonb 不接受 `\\u0000`; 工具输出或
+    模型文本一旦携带 NUL, 旧实现会抛 `UntranslatableCharacterError` 并让
+    整轮 run_turn 失败(实测 09-30 11:09 一次)。
+
+    `json.dumps(ensure_ascii=False)` 会把 NUL 序列化为 `\\u0000` **转义
+    序列**, 因此此处替换的是转义序列字面量(而非 `\\x00` 字节) —— 丢弃 NUL,
+    其余内容原样保留(该字符仅出现在二进制/畸形输出中, 无语义价值)。
+
+    Args:
+        payload: 事件负载 dict。
+
+    Returns:
+        jsonb 可直接接受的 JSON 文本(不含 NUL)。
+    """
+    return json.dumps(payload, ensure_ascii=False).replace("\\u0000", "")
+
+
 async def insert_react_event(
     conn: asyncpg.Connection,
     *,
@@ -72,7 +92,7 @@ async def insert_react_event(
         raise ValueError(
             f"event_type='{event_type}' 不合法,合法值: {sorted(_VALID_EVENT_TYPES)}"
         )
-    payload_json = json.dumps(payload, ensure_ascii=False)
+    payload_json = sanitize_payload_json(payload)
     event_id = await conn.fetchval(
         """
         INSERT INTO react_events (session_id, turn, event_type, payload)

@@ -243,7 +243,15 @@ def test_loop_detected_injects_note_and_emits_event():
 
 
 def test_loop_warning_exceeds_forces_stop():
-    """循环提示超限仍循环 → 强制终止本轮(final + 不执行更多工具)。"""
+    """循环提示超限 + 已给过换工具机会仍循环 → 强制终止本轮。
+
+    2026-10-27(A3) 变更语义: max_warnings 用尽后不再立即强杀, 而是先给一次
+    "必须换工具或直接作答"的最后机会(force_switch), 再下一次才 force_stop。
+
+    max_warnings=1 的时序:
+      iter1/iter2 正常 → iter3 第1次警告 → iter4 最后一次机会(执行)
+      → iter5 force_stop(不执行)
+    """
     _setup_schema()
 
     async def _run():
@@ -253,12 +261,12 @@ def test_loop_warning_exceeds_forces_stop():
             cm = ContextManager(session_id=session_id, system_prompt="sys", tools=[])
             await cm.build_initial(conn)
             echo = _echo_tool()
-            # max_warnings=1: 第一次检测循环注入提示(第3次调用), 第4次仍循环 → 终止
             adapter = _MockAdapter(responses=[
                 _tool_call("echo", '{"text": "x"}'),
                 _tool_call("echo", '{"text": "x"}'),
                 _tool_call("echo", '{"text": "x"}'),  # 第3次: 触发提示
-                _tool_call("echo", '{"text": "x"}'),  # 第4次: 仍循环 → 强制终止
+                _tool_call("echo", '{"text": "x"}'),  # 第4次: 最后机会
+                _tool_call("echo", '{"text": "x"}'),  # 第5次: 仍循环 → 强制终止
             ])
             events = []
             loop = ReactLoop(
@@ -272,9 +280,187 @@ def test_loop_warning_exceeds_forces_stop():
             finals = [e for e in events if e.get("event_type") == "final"]
             assert finals, "应产生 final(强制终止消息)"
             assert "死循环" in finals[-1]["payload"]["content"]
-            # 只执行了 3 次 echo(第4次被终止, 未执行)
+            # 只执行了 4 次 echo(第5次被终止, 未执行)
             n_tool_result = len([e for e in events if e.get("event_type") == "tool_result"])
-            assert n_tool_result == 3
+            assert n_tool_result == 4
+            # 事件序列: 警告 → 最后机会 → 强杀
+            loop_evts = [
+                e["payload"] for e in events
+                if e.get("event_type") == "tool_loop_detected"
+            ]
+            assert len(loop_evts) == 3
+            assert not loop_evts[0].get("force_switch")
+            assert not loop_evts[0].get("force_stop")
+            assert loop_evts[1].get("force_switch") is True
+            assert loop_evts[2].get("force_stop") is True
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())
+
+
+def test_last_chance_lets_model_switch_tool():
+    """A3: 最后一次机会里模型改用其他工具/直接作答 → 本轮不白跑。"""
+    _setup_schema()
+
+    async def _run():
+        conn = await asyncpg.connect(TEST_DSN)
+        try:
+            session_id = await _create_session(conn)
+            cm = ContextManager(session_id=session_id, system_prompt="sys", tools=[])
+            await cm.build_initial(conn)
+            echo = _echo_tool()
+            other = _echo_tool(name="other")
+            adapter = _MockAdapter(responses=[
+                _tool_call("echo", '{"text": "x"}'),
+                _tool_call("echo", '{"text": "x"}'),
+                _tool_call("echo", '{"text": "x"}'),   # 第3次: 警告
+                _tool_call("other", '{"text": "y"}'),  # 第4次: 听劝换了工具
+                ChatResult(content="基于已有信息作答", used_provider="mock"),
+            ])
+            events = []
+            loop = ReactLoop(
+                session_id=session_id, context_manager=cm,
+                adapter=adapter, tools=[echo, other], conn=conn,
+                cfg={"context": {"status_bar": {"enabled": False},
+                                 "loop": {"max_warnings": 1}}},
+                event_sink=_make_sink(events),
+            )
+            await loop.run_turn("loop test")
+            finals = [e for e in events if e.get("event_type") == "final"]
+            assert finals
+            # 拿到了正常答案, 不是"死循环已终止"
+            assert "死循环" not in finals[-1]["payload"]["content"]
+            # 换的工具被真正执行了
+            called = [
+                e["payload"]["tool_name"] for e in events
+                if e.get("event_type") == "tool_result"
+            ]
+            assert "other" in called
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())
+
+
+# ── A1: 完整参数指纹(不截断) ──
+
+def test_prefix_truncation_no_longer_causes_false_positive():
+    """A1 核心回归: 前 200 字符相同、尾部不同的参数不得被判 same_args。
+
+    复刻 10-27 会话 56160 的真实形态 —— 6 次 code_execution 共享同一段
+    import/header 样板前缀, 差异(URL 与正则)全落在第 200 字符之后。
+    旧实现 `[:200]` 截断后指纹完全相同 → 误杀。
+    """
+    _setup_schema()
+
+    async def _run():
+        conn = await asyncpg.connect(TEST_DSN)
+        try:
+            session_id = await _create_session(conn)
+            cm = ContextManager(session_id=session_id, system_prompt="sys", tools=[])
+            await cm.build_initial(conn)
+            loop = ReactLoop(session_id=session_id, context_manager=cm,
+                             adapter=_MockAdapter([]), tools=[], conn=conn,
+                             cfg={"context": {"status_bar": {"enabled": False}}})
+            boilerplate = (
+                "import urllib.request, ssl, re, urllib.parse, time\n"
+                "ctx = ssl.create_default_context()\n"
+                "HDR = {'User-Agent': 'Mozilla/5.0 ...'}\n"
+                + "# padding " + "x" * 180 + "\n"
+            )
+            assert len(boilerplate) > 200
+            for suffix in ("URL_A", "URL_B", "URL_C", "URL_D"):
+                assert loop._detect_tool_loop(
+                    "code_execution", {"code": boilerplate + suffix}
+                ) is None
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())
+
+
+def test_same_args_skipped_when_results_differ():
+    """A1 结果维度: 参数相同但每次结果不同 → 不算无进展的死循环。"""
+    _setup_schema()
+
+    async def _run():
+        conn = await asyncpg.connect(TEST_DSN)
+        try:
+            session_id = await _create_session(conn)
+            cm = ContextManager(session_id=session_id, system_prompt="sys", tools=[])
+            await cm.build_initial(conn)
+            loop = ReactLoop(session_id=session_id, context_manager=cm,
+                             adapter=_MockAdapter([]), tools=[], conn=conn,
+                             cfg={"context": {"status_bar": {"enabled": False}}})
+            args = {"query": "实时金价"}
+            key = loop._trace_key("web_search", args)
+            assert loop._detect_tool_loop("web_search", args) is None
+            loop._record_tool_output(key, "金价 601.2")
+            assert loop._detect_tool_loop("web_search", args) is None
+            loop._record_tool_output(key, "金价 602.7")   # 结果变了
+            # 第 3 次同参, 但结果有差异 → 放行
+            assert loop._detect_tool_loop("web_search", args) is None
+            loop._record_tool_output(key, "金价 602.9")
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())
+
+
+def test_same_args_still_detected_when_results_identical():
+    """A1 结果维度不能放过真死循环: 参数同且结果同 → 照判 same_args。"""
+    _setup_schema()
+
+    async def _run():
+        conn = await asyncpg.connect(TEST_DSN)
+        try:
+            session_id = await _create_session(conn)
+            cm = ContextManager(session_id=session_id, system_prompt="sys", tools=[])
+            await cm.build_initial(conn)
+            loop = ReactLoop(session_id=session_id, context_manager=cm,
+                             adapter=_MockAdapter([]), tools=[], conn=conn,
+                             cfg={"context": {"status_bar": {"enabled": False}}})
+            args = {"query": "weather"}
+            key = loop._trace_key("web_search", args)
+            assert loop._detect_tool_loop("web_search", args) is None
+            loop._record_tool_output(key, "same payload")
+            assert loop._detect_tool_loop("web_search", args) is None
+            loop._record_tool_output(key, "same payload")
+            assert loop._detect_tool_loop("web_search", args) == "same_args"
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())
+
+
+# ── A2: 警告文案 ──
+
+def test_same_args_note_guides_tool_switch():
+    """A2: 文案不得再断言"参数完全相同", 必须给出"工具失效→换工具"的指引。"""
+    _setup_schema()
+
+    async def _run():
+        conn = await asyncpg.connect(TEST_DSN)
+        try:
+            session_id = await _create_session(conn)
+            cm = ContextManager(session_id=session_id, system_prompt="sys", tools=[])
+            await cm.build_initial(conn)
+            loop = ReactLoop(session_id=session_id, context_manager=cm,
+                             adapter=_MockAdapter([]), tools=[], conn=conn,
+                             cfg={"context": {"status_bar": {"enabled": False}}})
+            note = loop._loop_note_message("same_args", "web_search")
+            # 旧文案的错误断言必须消失
+            assert "完全相同的参数" not in note
+            # 必须包含"换了参数仍无效果 = 工具失效 → 换工具/换数据源"
+            assert "不可用" in note or "失效" in note
+            assert "其他工具" in note
+            # 也必须给出"直接作答 + 说明缺口"的退路
+            assert "作答" in note
+            # A3 的最后机会文案: 必须明确"下一次触发就终止"
+            switch_note = loop._loop_switch_note("web_search")
+            assert "终止" in switch_note
+            assert "二选一" in switch_note
         finally:
             await conn.close()
 

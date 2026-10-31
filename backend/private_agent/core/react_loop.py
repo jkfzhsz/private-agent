@@ -22,6 +22,7 @@ Event 格式(推送到 event_queue):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import platform
@@ -34,6 +35,11 @@ from private_agent.core.billing import BillingRecorder
 from private_agent.core.checkpoint import CheckpointManager
 from private_agent.core.compressor import Compressor
 from private_agent.core.injection_guard import InjectionGuard
+from private_agent.core.stream_coalesce import (
+    DEFAULT_DELTA,
+    DEFAULT_THINKING,
+    StreamCoalescer,
+)
 from private_agent.core.token_estimator import TokenEstimator
 from private_agent.eval.online_failure_collector import FailureType
 from private_agent.models.base import AllProvidersFailedError, ChatResult, ModelAdapter
@@ -429,7 +435,15 @@ class ReactLoop:
         # 识别"同一工具/同参数反复调用"的死循环, 提示模型收敛, 超限强制终止
         # (区别于 max_iterations 的硬上限: 循环可能在 2-3 次迭代就反复)
         self._tool_call_trace: list[str] = []   # 本轮迭代内的 "name:argshash"
+        # 2026-10-27(A1): 工具结果指纹 —— trace_key → 最近几次的执行结果哈希。
+        # same_args 判定加"结果维度": 参数相同但结果确有差异说明在推进(如实时
+        # 数据每次不同), 只有"参数同且效果同"才算真死循环。这次修复的直接动因:
+        # 10-27 会话 56160 里 6 次 code_execution 参数完全不同(换 URL 换正则),
+        # 但共享同样板前缀, 旧实现只取前 200 字符 → 全判成同参 → 误杀。
+        self._recent_results: dict[str, list[str]] = {}
         self._loop_warnings = 0                  # 已注入的循环提示次数
+        # 2026-10-27(A3): force_stop 前是否已给过"必须换工具"的最后机会
+        self._loop_switch_warned = False
         self._loop_enabled = bool(
             self._cfg.get("context", {}).get("loop", {}).get("enabled", True)
         )
@@ -463,6 +477,31 @@ class ReactLoop:
         self._status_bar_inject_every = max(
             1, int(status_cfg.get("inject_every_iterations", 1))
         )
+        # 2026-09-30(A-1 事件风暴治理): 流式增量合流阈值。逐 token 的
+        # reasoning / 正文 delta 先按"时间 or 长度"合并成块, 再落库 + 推送,
+        # 避免单轮数万条事件打满前端渲染线程(详见 core/stream_coalesce.py 头注
+        # 与 docs/diagnosis-2026-09-30-thinking-event-storm.md)。
+        # enabled=false → 回退逐 chunk 旧行为(排障/对照实验用)。
+        _sc_cfg = (self._cfg.get("context", {}) or {}).get(
+            "stream_coalesce", {}
+        ) or {}
+        self._coalesce_enabled = bool(_sc_cfg.get("enabled", True))
+        self._coalesce_thinking: dict[str, float] = {
+            "interval_ms": float(
+                _sc_cfg.get("thinking_interval_ms", DEFAULT_THINKING["interval_ms"])
+            ),
+            "min_chars": int(
+                _sc_cfg.get("thinking_min_chars", DEFAULT_THINKING["min_chars"])
+            ),
+        }
+        self._coalesce_delta: dict[str, float] = {
+            "interval_ms": float(
+                _sc_cfg.get("delta_interval_ms", DEFAULT_DELTA["interval_ms"])
+            ),
+            "min_chars": int(
+                _sc_cfg.get("delta_min_chars", DEFAULT_DELTA["min_chars"])
+            ),
+        }
         # V2 上下文工程 - 上下文压缩(AI-Agents-in-Depth §2.7.4 / 蓝图 §3.9):
         # compress_adapter 按 compress_model 构建(main.py 传入), None 时
         # 压缩降级为纯滑动窗口(不摘要)。熔断器: 连续失败 3 次禁用本会话压缩。
@@ -552,15 +591,32 @@ class ReactLoop:
         }
 
         # 持久化到 DB(高频流式事件跳过)
+        # 2026-09-30(D-1): 落库失败**不再熔断整轮** —— 审计写入降级为
+        # "仅 WS 推送 + WARNING 日志"。事件流是观测通道, 不应因单条写入
+        # 异常(如历史 NUL 字符)让整轮对话失败(实测 09-30 11:09 一次:
+        # tool_result 携带 \u0000 → UntranslatableCharacterError → run_turn 崩)。
+        # 例外: ValueError(event_type 不合法) 属编程错误, 必须上抛 —— 保持
+        # "错误零静默"约定。
         if persist:
-            event_id = await insert_react_event(
-                self._conn,
-                session_id=self._session_id,
-                turn=self._turn,
-                event_type=event_type,
-                payload=payload or {},
-            )
-            event["event_id"] = event_id
+            try:
+                event_id = await insert_react_event(
+                    self._conn,
+                    session_id=self._session_id,
+                    turn=self._turn,
+                    event_type=event_type,
+                    payload=payload or {},
+                )
+                event["event_id"] = event_id
+            except ValueError:
+                raise
+            except Exception:  # noqa: BLE001
+                self._logger.exception(
+                    "react_event persist failed → 降级为仅 WS 推送 "
+                    "(session=%s turn=%s type=%s)",
+                    self._session_id,
+                    self._turn,
+                    event_type,
+                )
 
         # 推送到队列(测试消费)
         await self.event_queue.put(event)
@@ -592,6 +648,81 @@ class ReactLoop:
     # ──────────────────────────────────────────────────────────────────────────
     # Public API
     # ──────────────────────────────────────────────────────────────────────────
+
+    async def _maybe_recall_memories(self, user_message: str) -> None:
+        """2026-10-11(A-1): 每轮记忆召回(默认关闭, 失败绝不阻断对话)。
+
+        与 context_manager._inject_memories 的分工:
+        - _inject_memories: 会话**启动**一次性基线(全局画像 + 场景记忆)
+        - 本方法: 每轮按当轮用户消息**补充**, 治"话题漂移后开场记忆失配"
+
+        设计约束:
+        1. 结果进 **Active Zone**, 不进 Stable Zone —— 避免逐轮累积污染
+           持久上下文与 messages 表(这是与启动注入的关键区别);
+        2. 不重复注入开场已注入的记忆(按 id 去重), 否则每轮都是同一批;
+        3. 任何异常一律吞掉并记日志 —— 记忆是增强能力, 不是对话前提。
+
+        Args:
+            user_message: 当轮用户消息原文。
+        """
+        cfg = self._cfg or {}
+        recall_cfg = (cfg.get("memory") or {}).get("recall") or {}
+        if not recall_cfg.get("per_turn_enabled"):
+            return
+        mgr = getattr(self._context_manager, "_memory_manager", None)
+        if mgr is None or not hasattr(mgr, "recall_for_turn"):
+            return
+        try:
+            picked = await mgr.recall_for_turn(
+                user_message, scope=getattr(self._context_manager, "scene", None)
+            )
+        except Exception:  # noqa: BLE001 - 召回失败绝不阻断对话
+            self._logger.warning("per_turn memory recall failed", exc_info=True)
+            return
+        if not picked:
+            return
+        # 排除开场已注入的(id 去重), 避免每轮重复同一批记忆
+        seen: set[int] = set()
+        for zone in (
+            self._context_manager.frozen_zone.messages,
+            self._context_manager.stable_zone.messages,
+        ):
+            for msg in zone:
+                mid = msg.get("memory_ids")
+                if isinstance(mid, list):
+                    seen.update(x for x in mid if isinstance(x, int))
+        fresh = [m for m in picked if m.id not in seen]
+        if not fresh:
+            return
+        lines = ["[Recalled Memories]"]
+        for m in fresh:
+            tag = f"@{m.scope}" if m.scope != "global" else ""
+            content = m.content or ""
+            max_chars = (cfg.get("context") or {}).get("memory", {}).get(
+                "max_item_chars"
+            )
+            if max_chars and len(content) > max_chars:
+                content = content[:max_chars] + "…"
+            lines.append(f"[{m.type}{tag}] {content}")
+        text = "\n".join(lines)
+        # 只进内存 Active Zone, 不落 messages 表
+        self._context_manager.active_zone.messages.append(
+            {
+                "role": "user",
+                "content": text,
+                "memory_ids": [m.id for m in fresh],
+                "recalled": True,
+            }
+        )
+        await self._emit_event(
+            "context_injected",
+            payload={
+                "source": "per_turn_recall",
+                "bytes": len(text.encode("utf-8")),
+                "preview": text[:200],
+                "memory_ids": [m.id for m in fresh],
+            },
+        )
 
     async def run_turn(self, user_message: str = "", *, resume: bool = False) -> None:
         """执行一轮 ReAct 循环。
@@ -649,7 +780,9 @@ class ReactLoop:
         # 项目优化(opencode 借鉴): 循环检测 trace 按"整个对话轮"累积
         # (跨迭代; 跨轮模型重来, 不跨轮累积)
         self._tool_call_trace = []
+        self._recent_results = {}
         self._loop_warnings = 0
+        self._loop_switch_warned = False
 
         # 阶段三批次2(B-1): user_prompt_submit hook(可拒/改用户输入)
         if self._hook_runner is not None:
@@ -683,6 +816,12 @@ class ReactLoop:
             await self._context_manager.append_user_message(
                 self._conn, turn=self._turn, content=user_message,
             )
+
+        # 2026-10-11(A-1 记忆召回升级): 每轮按当轮话题补充召回记忆。
+        # 与启动注入(_inject_memories)的分工: 启动注入是会话开场基线,
+        # 本项解决"会话中途话题漂移后开场记忆已不相关"的体感迟钝。
+        # 默认关闭(memory.recall.per_turn_enabled=false); 失败绝不阻断对话。
+        await self._maybe_recall_memories(user_message)
 
         # thinking event 仅触发一次(首次模型调用后)
         has_emitted_thinking = False
@@ -780,18 +919,62 @@ class ReactLoop:
                 except Exception:  # noqa: BLE001
                     self._logger.warning("status_bar context_injected audit failed")
 
-            # 推理增量累积器(跨 iteration 的 thinking 事件流, 前端逐段展示)
+            # 推理增量累积器(完整推理, 供轮末补发/审计) + 事件合流器(A-1)
             reasoning_acc: list[str] = []
 
-            async def _emit_reasoning(text: str) -> None:
-                """推理增量回调: 产出 thinking 事件(前端'查看推理过程'逐段展示)。"""
-                if not text:
-                    return
-                reasoning_acc.append(text)
+            async def _flush_thinking_block(text: str) -> None:
+                """推理块发射点(A-1): 合流后的整块推理 → 落库 + WS 推送。"""
+                nonlocal has_emitted_thinking
+                has_emitted_thinking = True
                 await self._emit_event(
                     "thinking",
                     payload={"turn": self._turn, "reasoning": text},
                 )
+
+            thinking_coalescer = StreamCoalescer(
+                _flush_thinking_block,
+                interval_ms=self._coalesce_thinking["interval_ms"],
+                min_chars=self._coalesce_thinking["min_chars"],
+            )
+
+            async def _emit_reasoning(text: str) -> None:
+                """推理增量回调(A-1): 累积 + 交由合流器按阈值成块发出。
+
+                2026-09-30(事件风暴 / 无涯窗口前端空白): 推理模型(如
+                deepseek-v4.1-flash-global)流式逐 token 返回 reasoning_content,
+                旧实现对**每个 chunk** 都调 `_emit_event(persist=True)` —— 一条
+                DB INSERT + 一条 WS 推送。实测单轮 26,723 条 thinking、峰值
+                224 条/秒(402 秒内 27,905 条), 前端逐条 setState 打满渲染
+                主线程 → 现象为"内容一直不显示, 但轮次上限弹窗正常"(弹窗走
+                persist=False, 且出现在迭代上限挂起、事件流停止的窗口)。
+                现由合流器按 时间/长度 阈值成块发出: 事件数 O(token) → O(时间),
+                内容与顺序不变, 块级仍落库(保留审计); 首个 chunk 立即发出,
+                流式首字延迟不劣化。enabled=false 回退逐 chunk 旧行为。
+                详见 docs/diagnosis-2026-09-30-thinking-event-storm.md。
+                """
+                if not text:
+                    return
+                reasoning_acc.append(text)
+                if self._coalesce_enabled:
+                    await thinking_coalescer.feed(text)
+                else:
+                    await _flush_thinking_block(text)
+
+            # 正文 delta 合流器(打字机粒度更细, 默认 80ms/40 字符)
+            delta_coalescer = StreamCoalescer(
+                self._emit_delta,
+                interval_ms=self._coalesce_delta["interval_ms"],
+                min_chars=self._coalesce_delta["min_chars"],
+            )
+
+            async def _emit_delta_stream(text: str) -> None:
+                """正文增量回调(A-1): 与推理同理合流, 但阈值更细保打字机手感。"""
+                if not text:
+                    return
+                if self._coalesce_enabled:
+                    await delta_coalescer.feed(text)
+                else:
+                    await self._emit_delta(text)
 
             # 调用模型(流式优先: adapter 支持 chat_stream 时使用)
             # 工具 schema: 本轮求值的注入子集(方向一动态 top-N), 兜底全量
@@ -921,7 +1104,7 @@ class ReactLoop:
                         messages,
                         round_schemas,
                         max_tokens=self._max_output_tokens,
-                        on_delta=self._emit_delta,
+                        on_delta=_emit_delta_stream,
                         on_reasoning=_emit_reasoning,
                         require_vision=require_vision,
                     )
@@ -982,6 +1165,13 @@ class ReactLoop:
                 )
                 return
 
+            # A-1(2026-09-30 事件风暴): 冲掉合流器残余 —— 本迭代尾部的
+            # 增量必须在 thinking 补发/final 之前落库+推送, 保证内容不丢、
+            # 事件顺序为 delta → thinking → (tool_call|final)。空缓冲为 no-op。
+            if self._coalesce_enabled:
+                await thinking_coalescer.flush()
+                await delta_coalescer.flush()
+
             # B4 P0-4: 记录对话计费
             try:
                 if hasattr(result, "usage") and result.usage is not None:
@@ -997,23 +1187,24 @@ class ReactLoop:
                 self._logger.exception("billing record_usage failed")
 
             # 首次模型调用后产出 thinking event(推理过程)
-            # 流式已通过 on_reasoning 逐段推送; 非流式/无 reasoning 时补发完整内容
-            # (始终发: 纯 tool_call 无文本时也保留 thinking 事件, 事件序列稳定)
+            # A-1(2026-09-30): 流式推理已由合流器按块发出 —— 此处只在
+            # "本 turn 从未发出过 thinking"时补发一条(纯 tool_call、非流式
+            # 响应等), 以保持事件序列稳定(原注释: 始终发)。
             if not has_emitted_thinking:
-                if not reasoning_acc:
-                    reason_text = (
-                        getattr(result, "reasoning_content", None)
-                        or result.content
-                        or ""
-                    )
-                    await self._emit_event(
-                        "thinking",
-                        payload={
-                            "turn": self._turn,
-                            "reasoning": reason_text,
-                            "content": result.content or "",
-                        },
-                    )
+                reason_text = (
+                    "".join(reasoning_acc)
+                    or getattr(result, "reasoning_content", None)
+                    or result.content
+                    or ""
+                )
+                await self._emit_event(
+                    "thinking",
+                    payload={
+                        "turn": self._turn,
+                        "reasoning": reason_text,
+                        "content": result.content or "",
+                    },
+                )
                 has_emitted_thinking = True
 
             if result.tool_calls:
@@ -1092,8 +1283,13 @@ class ReactLoop:
                     # 已提示满 max_warnings 仍循环 → 本轮直接终止(不执行工具,
                     # 避免继续烧 token), 给模型一次看到提示收敛的机会在前一次
                     # cfg context.loop.enabled=false 可整体关闭(兼容旧测试)
+                    # A1(2026-10-27): trace_key 在此算好, 既传给检测器(保证与
+                    # 结果回填同键), 也随 plan 带到 Phase C 用于回填结果指纹。
+                    call_trace_key = self._trace_key(tool_name, args)
                     loop_type = (
-                        self._detect_tool_loop(tool_name, args)
+                        self._detect_tool_loop(
+                            tool_name, args, trace_key=call_trace_key
+                        )
                         if self._loop_enabled
                         else None
                     )
@@ -1118,8 +1314,35 @@ class ReactLoop:
                                 "tool loop detected (type=%s, tool=%s, warning=%d)",
                                 loop_type, tool_name, self._loop_warnings,
                             )
+                        elif not self._loop_switch_warned:
+                            # A3(2026-10-27): force_stop 前多给 1 次迭代 ——
+                            # 此前 max_warnings 用尽即强杀, 整轮白跑(10-27
+                            # 会话 56160 的 turn 2 就是这样丢的)。这里注入
+                            # 一条"必须换工具或作答"的强指令, 再给模型一次机会。
+                            self._loop_switch_warned = True
+                            self._loop_warnings += 1
+                            self._context_manager.active_zone.messages.append(
+                                {
+                                    "role": "user",
+                                    "content": self._loop_switch_note(tool_name),
+                                }
+                            )
+                            await self._emit_event(
+                                "tool_loop_detected",
+                                payload={
+                                    "turn": self._turn,
+                                    "iteration": self._iteration,
+                                    "loop_type": loop_type,
+                                    "tool_name": tool_name,
+                                    "force_switch": True,
+                                },
+                            )
+                            self._logger.warning(
+                                "tool loop last-chance switch demanded "
+                                "(type=%s, tool=%s)", loop_type, tool_name,
+                            )
                         else:
-                            # 已提示满上限仍循环 → 强制终止本轮
+                            # 已提示满上限 + 已给过换工具机会仍循环 → 强制终止本轮
                             await self._emit_event(
                                 "tool_loop_detected",
                                 payload={
@@ -1337,6 +1560,8 @@ class ReactLoop:
                             "tool_name": tool_name,
                             "args": args,
                             "tool_def": tool_def,
+                            # A1(2026-10-27): 携带指纹, Phase C 用它回填结果哈希
+                            "trace_key": call_trace_key,
                         }
                     )
 
@@ -1672,6 +1897,12 @@ class ReactLoop:
                         tool_name = plan["tool_name"]
                         tool_call_id = plan["tool_call_id"]
 
+                        # A1(2026-10-27): 回填本次执行的结果指纹 —— 供下一次
+                        # same_args 判定区分"参数同但每次有新产出"与"真无进展"。
+                        self._record_tool_output(
+                            plan.get("trace_key"), tool_result.output or ""
+                        )
+
                         # V2 状态栏: 记录工具结果(失败计数供状态栏渲染)
                         self._status_bar.record_tool_result(
                             tool_name, error=tool_result.error
@@ -1893,7 +2124,13 @@ class ReactLoop:
         self._limit_event.set()
 
     async def _emit_delta(self, text: str) -> None:
-        """流式增量回调: 产出 delta 事件(前端逐句/逐字渲染)。"""
+        """delta 事件发射点(前端打字机渲染)。
+
+        2026-09-30(A-1 事件风暴治理): 本方法不再直接作为 adapter 的
+        `on_delta` —— 正文增量先经 `StreamCoalescer` 按 时间/长度 阈值合并,
+        再以本方法作**块级**发射点落库 + 推送; 直接调用本方法则退化为
+        单条 delta(测试/兼容路径, 行为与旧版一致)。
+        """
         if not text:
             return
         await self._emit_event(
@@ -2415,27 +2652,59 @@ class ReactLoop:
                     "archive compressed msg %s failed", msg_id,
                 )
 
-    def _detect_tool_loop(self, tool_name: str, args: dict) -> str | None:
+    @staticmethod
+    def _trace_key(tool_name: str, args: dict) -> str:
+        """工具调用指纹 `name:sha1(完整参数)`。
+
+        2026-10-27(A1): 原实现 `json.dumps(args)[:200]` 只取前 200 字符 ——
+        参数有共同样板前缀时(如 code_execution 每次都是同一段 import/header,
+        差异在后面的 URL 与正则), 截断后指纹完全相同 → 换参数重试被误判成
+        "同参死循环"。改为完整参数 sha1, 不截断。
+
+        Phase A 与 _detect_tool_loop 共用本函数, 保证 trace 与结果回填的
+        键严格一致(同一 args 得到同一 key)。
+        """
+        try:
+            raw = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        except Exception:  # noqa: BLE001 - 不可序列化的参数退化为无指纹
+            return f"{tool_name}:"
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+        return f"{tool_name}:{digest}"
+
+    def _record_tool_output(self, trace_key: str | None, output: str) -> None:
+        """回填一次工具执行的输出指纹(A1 结果维度, 供 same_args 判定)。
+
+        只保留最近 3 次, 防止同一 trace_key 长期占用内存。
+        """
+        if not trace_key:
+            return
+        digest = hashlib.sha1((output or "").encode("utf-8")).hexdigest()
+        bucket = self._recent_results.setdefault(trace_key, [])
+        bucket.append(digest)
+        if len(bucket) > 3:
+            del bucket[0]
+
+    def _detect_tool_loop(
+        self, tool_name: str, args: dict, trace_key: str | None = None
+    ) -> str | None:
         """Doom Loop 检测(opencode 借鉴): 识别工具调用死循环模式。
 
         记录调用到本轮 trace 后, 检查两种循环模式:
-        - same_args: 同一工具 + 同一归一化参数连续出现 ≥ threshold 次
-          (模型反复用完全相同参数重试, 典型 stuck loop)
+        - same_args: 同一工具 + 同一参数指纹连续出现 ≥ threshold 次,
+          **且**最近两次执行结果没有差异(真死循环的双重特征)
         - same_tool: 最近 N 次调用中同一工具占比过高且无其他工具穿插
           (单工具轰炸, 如反复 web_search 同一查询)
 
         Args:
             tool_name: 工具名。
             args: 工具参数 dict。
+            trace_key: 预先算好的指纹(Phase A 传入, 与结果回填对齐);
+                缺省时内部按 _trace_key 现算。
 
         Returns:
             循环类型("same_args"/"same_tool")或 None(无循环)。
         """
-        try:
-            args_key = json.dumps(args, sort_keys=True, ensure_ascii=False)[:200]
-        except Exception:
-            args_key = ""
-        trace_key = f"{tool_name}:{args_key}"
+        trace_key = trace_key or self._trace_key(tool_name, args)
         self._tool_call_trace.append(trace_key)
 
         # 模式 1: 同参数重复
@@ -2444,7 +2713,13 @@ class ReactLoop:
             len(recent) >= self._loop_same_args_threshold
             and len(set(recent)) == 1
         ):
-            return "same_args"
+            # A1 结果维度: 参数确已相同, 但若最近两次结果不同 → 说明每次
+            # 调用仍有新产出(如实时行情/时间戳), 不算无进展的死循环。
+            seen = self._recent_results.get(trace_key, [])
+            if len(seen) >= 2 and seen[-1] != seen[-2]:
+                pass  # 有进展, 不判 same_args
+            else:
+                return "same_args"
         # 模式 2: 同工具高频(最近 8 次中 ≥ threshold 次)且参数种类少
         # 0.5.1(2026-08-10 蒋先生反馈"批量记忆被判死循环"): 原实现只看
         # 工具名不看参数 —— 批量记忆多只股票(同工具不同参数)被误判。
@@ -2463,18 +2738,38 @@ class ReactLoop:
         return None
 
     def _loop_note_message(self, loop_type: str, tool_name: str) -> str:
-        """构造循环提示消息(注入模型上下文, 引导收敛而非硬终止)。"""
+        """构造循环提示消息(注入模型上下文, 引导收敛而非硬终止)。
+
+        2026-10-27(A2): 原文案断言"你在用**完全相同的参数**重试" —— 与
+        10-27 会话的事实不符(参数已变, 只是效果相同), 模型据此无法纠正。
+        改为区分两种情形并给出可执行动作。
+        """
         if loop_type == "same_args":
             return (
-                "[System Note] 检测到你在反复使用完全相同的参数调用工具 "
-                f"{tool_name}——这看起来是一个死循环。请停止重试, 检查上一次"
-                "工具返回结果后改变策略(换参数/换工具), 或直接基于已有信息"
-                "给出最终回答。"
+                "[System Note] 检测到你用相同的参数反复调用工具 "
+                f"{tool_name}，且返回结果没有变化——这看起来是死循环。\n"
+                "请立即停止重试，并按情况改变策略：\n"
+                "1) 若你其实换过参数/换过写法但效果仍相同（例如换了 URL、"
+                "换了关键词，返回的却是同一批内容），说明**该工具/该数据源"
+                "当前不可用**，请改用其他工具或数据源；\n"
+                "2) 若确实需要同一参数，说明这条路径已走不通，请直接基于"
+                "已有信息作答，并明确说明数据缺口。"
             )
         return (
             "[System Note] 检测到你连续多次调用工具 "
             f"{tool_name} 且没有进展——这看起来是一个死循环。请停止该模式, "
             "要么换一种方法继续, 要么直接给出最终回答。"
+        )
+
+    def _loop_switch_note(self, tool_name: str) -> str:
+        """A3: force_stop 前的最后机会 —— 强指令, 必须换工具或直接作答。"""
+        return (
+            "[System Note] 最后一次机会：本轮已连续多次检测到循环，"
+            "下一次再触发将直接终止本轮执行（当前进度会白费）。\n"
+            "你现在必须二选一，不要再调用 "
+            f"{tool_name}：\n"
+            "① 换用一个与它不同的工具/数据源继续推进；或\n"
+            "② 停止调用工具，直接基于已获得的信息作答，并说明哪些数据没拿到。"
         )
 
     async def _rollback_last_tool_round(self) -> bool:
