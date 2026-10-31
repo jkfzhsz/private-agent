@@ -188,3 +188,101 @@ def test_adapter_uses_injected_client():
     )
     result = asyncio.run(injected_adapter.chat(messages=[{"role": "user", "content": "hi"}]))
     assert result.content == "x"
+
+
+# ── 2026-10-27: 流式 usage 提取（LLM 用量恒为 0 的根因修复）──────────────
+
+
+def _sse_client(chunks: list[dict], base_url: str = "http://m.test") -> httpx.AsyncClient:
+    """构造返回 SSE 流的 mock client（chat_stream 用）。"""
+    body = "".join(
+        f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks
+    ) + "data: [DONE]\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, text=body, headers={"content-type": "text/event-stream"}
+        )
+
+    return _make_mock_client(handler, base_url)
+
+
+def test_chat_stream_extracts_usage_from_chunk_with_choices():
+    """2026-10-27 根因修复: DeepSeek 官方把 usage 挂在**最后一个带 choices 的
+    chunk** 上（choices=[{index:0, delta:{}, finish_reason:'stop'}], usage={...}）。
+
+    修复前实现只在 `if not choices` 分支提取 usage → 该形态下 usage 永远丢失
+    → react_events.token_usage 零记录 → 前端 LLM 用量恒为 0。
+    生产取证（10-27）：api.deepseek.com 流式 8 个 chunk，仅最后一个
+    （has_choices=True/choices_len=1, has_usage=True）带用量。
+    """
+    chunks = [
+        {"choices": [{"index": 0, "delta": {"content": "hi"}}]},
+        {
+            "choices": [
+                {"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}
+            ],
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 2,
+                "total_tokens": 13,
+                "prompt_cache_hit_tokens": 4,
+            },
+        },
+    ]
+    adapter = OpenAICompatibleAdapter(
+        base_url="http://m.test", api_key="k",
+        client=_sse_client(chunks), provider_name="m",
+    )
+    result = asyncio.run(
+        adapter.chat_stream(messages=[{"role": "user", "content": "hi"}], tools=None)
+    )
+    assert result.content == "hi"
+    assert result.usage is not None, "usage 必须从带 choices 的 chunk 中提取"
+    assert result.usage.input_tokens == 11
+    assert result.usage.output_tokens == 2
+    assert result.usage.total_tokens == 13
+    assert result.usage.cached_tokens == 4
+
+
+def test_chat_stream_extracts_usage_from_empty_choices_chunk():
+    """OpenAI 标准形态（含 tokenrhythm 等中转）: usage 在 choices=[] 的独立
+    chunk 里 —— 修复不得破坏这条既有路径。"""
+    chunks = [
+        {"choices": [{"index": 0, "delta": {"content": "hi"}}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 7,
+                "completion_tokens": 1,
+                "total_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 3},
+            },
+        },
+    ]
+    adapter = OpenAICompatibleAdapter(
+        base_url="http://m.test", api_key="k",
+        client=_sse_client(chunks), provider_name="m",
+    )
+    result = asyncio.run(
+        adapter.chat_stream(messages=[{"role": "user", "content": "hi"}], tools=None)
+    )
+    assert result.usage is not None
+    assert result.usage.total_tokens == 8
+    assert result.usage.cached_tokens == 3
+
+
+def test_chat_stream_usage_none_when_absent():
+    """provider 不返回 usage（未开启 include_usage 或全零）→ usage=None,
+    上层 billing 守卫跳过, 不阻断主流程。"""
+    chunks = [{"choices": [{"index": 0, "delta": {"content": "hi"}}]}]
+    adapter = OpenAICompatibleAdapter(
+        base_url="http://m.test", api_key="k",
+        client=_sse_client(chunks), provider_name="m",
+    )
+    result = asyncio.run(
+        adapter.chat_stream(messages=[{"role": "user", "content": "hi"}], tools=None)
+    )
+    assert result.usage is None
+    assert result.content == "hi"
+

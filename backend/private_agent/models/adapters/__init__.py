@@ -229,13 +229,17 @@ class OpenAICompatibleAdapter(ModelAdapter):
                     chunk = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                # usage 提取必须放在 choices 判空之前: 两种上游形态并存 ——
+                # ① OpenAI 标准: 末尾独立 chunk(choices=[]) 带 usage;
+                # ② DeepSeek 官方: usage 挂在最后一个**带 choices** 的 chunk 上。
+                # 之前只在 "not choices" 分支提取, 形态② 被整段 continue 丢弃,
+                # 导致 ChatResult.usage 恒为 None → token_usage 事件不落库 →
+                # 前端"LLM 用量"全 0。
+                chunk_usage = chunk.get("usage")
+                if chunk_usage:
+                    usage = self._extract_usage(chunk_usage)
                 choices = chunk.get("choices") or []
                 if not choices:
-                    # 流式 usage chunk: 无 choices 但带 usage(OpenAI 兼容,
-                    # stream_options.include_usage 时末尾返回) —— 修复此前
-                    # 被 continue 跳过导致 usage 永远丢失
-                    if chunk.get("usage"):
-                        usage = self._extract_usage(chunk["usage"])
                     continue
                 delta = choices[0].get("delta", {}) or {}
                 # 推理与正文分离: reasoning_content → on_reasoning, content → on_delta
