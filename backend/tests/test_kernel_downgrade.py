@@ -44,14 +44,16 @@ class TestBuiltinKernelMarkers:
         }
 
     def test_three_downgraded_tools(self):
-        """search_knowledge/read_artifact/memory_search/search_lessons 下沉为
-        is_kernel=False (0.5.0 M1: memory_search 为记忆按需检索工具, 非内核;
-        Phase 1: search_lessons 经验检索同模式)。"""
+        """search_knowledge/read_artifact/memory_search/search_lessons/render_preview
+        下沉为 is_kernel=False (0.5.0 M1: memory_search 为记忆按需检索工具, 非内核;
+        Phase 1: search_lessons 经验检索同模式;
+        2026-09-30: render_preview 产物预览按需装配, 非内核)。"""
         registry = ToolRegistry()
         register_all_builtins(registry)
         non_kernel = {t.name for t in registry.list_tools() if not t.is_kernel}
         assert non_kernel == {
-            "search_knowledge", "read_artifact", "memory_search", "search_lessons",
+            "search_knowledge", "read_artifact", "memory_search",
+            "search_lessons", "render_preview",
         }
 
 
@@ -130,5 +132,6 @@ class TestWhitelistUnchanged:
         register_all_builtins(registry)
         all_tools = registry.list_tools_for_session(None)
         # 0.5.1: 12 类内置(8 内核 + 4 非内核); Phase 1: 新增 search_lessons;
-        # 2026-08-13: 新增 system_capabilities(内核) → 13
-        assert len(all_tools) == 13
+        # 2026-08-13: 新增 system_capabilities(内核) → 13;
+        # 2026-09-30: 新增 render_preview(非内核, 产物预览) → 14
+        assert len(all_tools) == 14
