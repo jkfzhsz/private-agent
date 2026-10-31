@@ -99,14 +99,33 @@ context:
   # 项目优化(opencode 借鉴): Doom Loop 死循环检测(工具反复调用提前终止)。
   loop:
     enabled: true  # [runtime] 整体开关(测试可关闭)
-    max_warnings: 2  # [runtime] 提示多少次后仍循环则强制终止
-    same_args_threshold: 3  # [runtime] 同参数重复 ≥3 次判定循环
+    # 2026-10-27(A3): 语义已变 —— 提示满 max_warnings 次后不立即强杀,
+    # 而是再给 1 次"必须换工具或直接作答"的最后机会(事件带 force_switch),
+    # 再次触发才 force_stop。避免"整轮白跑"(10-27 会话 56160 turn 2 即此)。
+    max_warnings: 2  # [runtime] 常规提示次数(之后还有 1 次换工具机会)
+    # 2026-10-27(A1): 参数指纹改完整 sha1(原截断前 200 字符会误判长参数工具);
+    # 并加结果维度 —— 参数同但结果每次都不同视为有进展, 不判循环。
+    same_args_threshold: 3  # [runtime] 同参数重复 ≥3 次(且结果无差异)判定循环
     same_tool_threshold: 5  # [runtime] 最近 8 次中同工具 ≥5 次判定循环
   status_bar:
     enabled: true  # [runtime]
     inject_per_turn: true  # [runtime]
     # 方向三: 状态栏注入频率(迭代粒度)。1=每迭代(原行为); 3=每 3 迭代 1 次
     inject_every_iterations: 3  # [runtime]
+  # 2026-09-30(A-1 事件风暴治理): 流式增量合流。
+  # 推理模型逐 token 返回 reasoning_content; 若逐 chunk 落库+推送会产生
+  # 单轮数万条事件(实测 26,723 条 / 峰值 224 条/秒)打满前端渲染线程 ——
+  # 现象为"内容一直不显示, 但轮次上限弹窗正常"。此处按"时间 or 长度"
+  # 阈值把增量合并成块再发出: 内容与顺序不变, 事件数由 O(token) 降为
+  # O(时间); 首个 chunk 立即发出, 流式首字延迟不劣化; 块级仍落库(保留审计)。
+  # enabled=false 回退逐 chunk 旧行为(排障/对照实验用)。
+  # 详见 docs/diagnosis-2026-09-30-thinking-event-storm.md。
+  stream_coalesce:
+    enabled: true  # [runtime]
+    thinking_interval_ms: 200  # [runtime] 推理块最大间隔(ms)
+    thinking_min_chars: 200    # [runtime] 推理块长度阈值(达到立即发出)
+    delta_interval_ms: 80      # [runtime] 正文块最大间隔(打字机手感)
+    delta_min_chars: 40        # [runtime] 正文块长度阈值(达到立即发出)
   # 方向三: 知识库片段注入精简
   kb:
     injection:
@@ -155,9 +174,83 @@ memory:
   # 0.5.0 M3 B3: 驱逐前巩固归档(摘要入 user_memories_archive 再 deactivate)
   archive_before_evict: true  # [runtime]
   eviction:  # [runtime]
-    max_active_count: 200
-    min_importance_threshold: 0.3
+    # 2026-10-11 由 200 上调至 320。理由(生产实测):
+    #   ① 治理后活跃 198/200, 余量仅 2 条 —— 再一个提取周期(间隔 8 轮,
+    #      单轮产出 5~15 条)即触发淘汰, 而淘汰队列前 8 位含刚复活的
+    #      #13(acc=13)/#25(acc=3) 等高价值记忆;
+    #   ② 淘汰已按 importance × access_count 排序, 不会优先牺牲高价值;
+    #   ③ 库容量无压力(表仅 1158 行), 上调上限只影响"何时淘汰"不影响性能。
+    # 注入侧仍受 inject_limit=10 + 多样性约束限制, 上限提高**不会**
+    # 增加单轮注入量, 只是给淘汰更长的缓冲期。
+    max_active_count: 320
+    min_importance_threshold: 0.3   # 注: 此阈值恒不触发(全库 imp 最小 0.5), 见设计文档
     expire_days: 30
+
+  # ===========================================================================
+  # 2026-10-11 记忆召回升级(A/B 档)
+  # 设计文档: docs/next-phase-plan-2026-10-11-memory-recall-upgrade.md
+  #
+  # 回滚纪律: 类默认全部关闭(0/false), 此处给值才生效。任一项出问题
+  #           把对应值改回 0/false 即可即时回滚, 无需改代码。
+  #
+  # 背景(生产取证): 活跃 201 条中 decision 占 182 条(90%), importance
+  #   仅 3 个离散值 → 排序退化为"按时间排"; 8 条注入槽位曾被同一旧决策的
+  #   6 种表述吃满; 76% 记忆从未被访问; memory_search 调用率 2.9%。
+  # ===========================================================================
+
+  # ── A-3 注入多样性约束(本批核心, 直击"调取被弃用内容") ──
+  # 同一语义簇最多保留 cap 条。cap=2 为蒋先生 2026-10-11 拍板值。
+  #
+  # threshold=0.40 为 2026-10-11 生产 201 条**全量 O(n²) 聚类实测**校准值
+  # (非估算)。大簇抽样人工核验全部为同一决策的真重复:
+  #   14 条簇 = "执行B方案·技术尽调意见书" 同一决定的各种表述
+  #   13 条簇 = "首选导师曾松林"
+  #    7 条簇 = "视角取D+E"
+  #    6 条簇 = "交付形态C(报告+PPT)"
+  #    6 条簇 = "暂不接入Jev模型"
+  # 阈值敏感度: 0.40→119 簇(最大 14); 0.55→149 簇(最大 13 但被拆散成
+  # 多个小簇, cap 失效)。**故取 0.40 而非原估的 0.55。**
+  # 聚类算法见 manager._apply_diversity(并查集传递闭包, 非单遍贪心 ——
+  # 贪心会被链式簇打散, 实测失效)。
+  inject_diversity_cap: 2  # [runtime] 0=关闭多样性约束
+  inject_diversity_threshold: 0.40  # [runtime] 语义簇判定阈值
+
+  # ── A-1 每轮记忆召回(治"会话中途话题漂移后开场记忆失配") ──
+  # 与启动注入的分工: 启动注入=会话开场基线(Stable Zone);
+  # 本项=每轮按当轮话题补充(仅 Active Zone, 不落 messages 表)。
+  # 诚实声明: 确定性关键词匹配, 非语义检索 —— 用词不一致会漏召。
+  recall:
+    per_turn_enabled: true  # [runtime] false=关闭(每轮省 1 次 DB 查询)
+    per_turn_limit: 3      # [runtime] 每轮召回条数上限
+
+  # ── B-1 写入期语义合并(治重复产生源头) ──
+  # 0.70 = 2026-10-11 生产 201 条实测校准值(平台区 0.68~0.72 中点;
+  # 敏感区 83 对逐条人工核验全为真重复)。详见设计文档 §二。
+  # 合并 = 信息单调不降: 新表述更长才替换 content(替换前归档快照),
+  # 更短则仅累加 access_count —— 最坏是漏合并, 不会误删。
+  merge_similarity_threshold: 0.70  # [runtime] 0=关闭语义合并
+
+  # ── B-2 todo 生命周期(2026-10-26 A3 启用) ──
+  # 10-25 提取风暴产出 28 条 todo(imp=0.5, 无完成态标记) —— 待办完成后
+  # 无从失效, 常驻挤占 320 容量并参与注入竞争。14 天未被访问 = 基本失效。
+  # 淘汰点: ① 写入路径 insert_with_merge(有新记忆时); ② evict_memories
+  # 周期点(提取后), 长期无写入也兜底。
+  # 回滚: 改回 0 即关闭(类默认 0, 无需改代码)。
+  todo_ttl_days: 14  # [runtime]
+
+  # ── A1 断连补提取冷却期(2026-10-26) ──
+  # 生产取证 10-25 sess 42693: 6 轮会话 46 分钟内 7 次全量提取、落库 78 条
+  # 近重复。根因是 WS 断连重连时 max_turn 未推进, 原守卫
+  # `max_turn % 8 < 2` 恒为假。A1 追加两道守卫:
+  #   ① 无新增 ≥2 个 user 轮次 → 跳过; ② 距上次提取 < 本值 → 跳过。
+  # 详见 docs/maintenance-review-2026-10-26.md §三 A1。
+  # 回滚: 改 0 = 关闭时间守卫(轮次守卫仍生效)。
+  extract_cooldown_minutes: 30  # [runtime]
+
+  # ── B-3 decision 替代降级(默认关闭) ──
+  # 双重安全阀: 相似度 >= 本值 **且** 新表述含否定/替代标记
+  # (改为/不再/放弃/取消/其实/修正...) 才降级旧条。单纯近义重复不降级。
+  supersede_threshold: 0.0  # [runtime] 0=关闭
 
 # ------------------------------------------------------------------------------
 # 6. 知识库配置(4.9、4.10、4.11、4.13)
@@ -280,7 +373,20 @@ tools:
       # 0.5.0 M1: 记忆按需检索(全局其他内容/归档召回)无条件注入
       - "memory_search"
   web_search:
-    backend: "duckduckgo"  # 当前默认 duckduckgo(国际,无 key); 可选 bing(HTML 解析) | bocha(已停用)
+    # 2026-10-27: 单后端 → 有序后端链(按序尝试, 第一个成功即返回)。
+    # 动机: 旧配置 bing 单后端(bing HTML 解析已退化, 不同 query 返回逐字节
+    # 相同结果)导致搜索结果串号 → 模型反复重试 → 触发工具死循环误判。
+    #   searchpin: Searchpin MCP 的 web_search(多引擎 + 嵌入重排, 首选)
+    #   deepseek:  DeepSeek 官方 Search API(2026-10-17 上线, 与模型共用同一
+    #              密钥, 5 元/千次成功请求; 返回 summary/authority/rerank_score)
+    #   bing / duckduckgo: 免费兜底(bing 解析已退化, 仅末位; duckduckgo 无 key)
+    backends: ["searchpin", "deepseek", "duckduckgo"]
+    backend: "duckduckgo"  # 旧单值字段: 仅 backends 缺省时生效(向后兼容)
+    deepseek:
+      base_url: "https://api.deepseek.com"
+      api_key_env: ""      # 空 = 自动探测 PA_DEEPSEEK_API_KEY / PA_*DEEPSEEK*_API_KEY
+      count: 8             # 默认返回条数(1-50)
+      need_content: false  # true = 返回网页正文(更全但显著增加 token)
     # 外部服务统一从前端接入(MCP), 专用搜索 API(如 bocha)不再后端配置
   permission:
     cache_ttl_sec: 3600  # [runtime]
