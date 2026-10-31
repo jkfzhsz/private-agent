@@ -170,6 +170,30 @@ class MCPToolManager:
     # 工具装配
     # --------------------------------------------------------------------------
 
+    # discover_tools 超时的派生边界(秒)。
+    # 2026-10-27: Searchpin 内含 embedding 重排模型, 冷启动 discover 实测 6.75s;
+    # office 场景 9 server 并发装配首轮 9.8s —— 旧的硬编码 timeout=10 余量仅 0.2s,
+    # 稍有波动(杀软扫描/磁盘抖动)即静默装配失败, 模型退化到已退化的 builtin
+    # web_search(bing HTML 解析) → 串号结果 → 重试 → 触发工具死循环误判。
+    _DISCOVER_TIMEOUT_DEFAULT = 25.0
+    _DISCOVER_TIMEOUT_MIN = 15.0
+    _DISCOVER_TIMEOUT_MAX = 30.0
+
+    def _discover_timeout(self, svc: dict) -> float:
+        """从 server 配置的 timeout_sec 派生 discover 超时, clamp 到 [15, 30]。
+
+        上限 30s 防单 server 拖死整个装配(装配在 gather 里并发, 最坏等 30s);
+        下限 15s 给冷启动(嵌入模型加载)留足余量。
+        """
+        raw = svc.get("timeout_sec")
+        base = self._DISCOVER_TIMEOUT_DEFAULT
+        if raw is not None:
+            try:
+                base = float(raw)
+            except (TypeError, ValueError):
+                base = self._DISCOVER_TIMEOUT_DEFAULT
+        return max(self._DISCOVER_TIMEOUT_MIN, min(self._DISCOVER_TIMEOUT_MAX, base))
+
     async def get_tools(self, cfg: dict, server_ids: list[str] | None = None) -> list[ToolDef]:
         """从配置装配 MCP 工具(懒连接 + 缓存 + 并发装配)。
 
@@ -219,7 +243,7 @@ class MCPToolManager:
             return []
         try:
             mcp_tools = await asyncio.wait_for(
-                client.discover_tools(), timeout=10
+                client.discover_tools(), timeout=self._discover_timeout(svc)
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("MCP '%s' discover_tools failed: %s", sid, e)
