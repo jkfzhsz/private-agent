@@ -578,8 +578,16 @@ export default function App(): JSX.Element {
       }
       const files = text.match(fileRe) ?? [];
       for (const f of files) {
-        const name = f.split("/").pop() ?? f;
-        list.push({ type: "file", url: `${FILES_BASE}/${name}`, name });
+        // 2026-10-19: 保留原始路径 —— 产物点击改为「定位本地文件 + 系统默认
+        // 程序打开」, 只留文件名会在 outputs 之外的目录(沙箱/工作区)失配。
+        const rawPath = f.replace(/^\/+/, "");
+        const name = rawPath.split(/[\\/]/).pop() ?? rawPath;
+        list.push({
+          type: "file",
+          url: `${FILES_BASE}/${encodeURIComponent(name)}`,
+          name,
+          path: rawPath,
+        });
       }
     }
     return Array.from(new Map(list.map((a) => [a.url, a])).values());

@@ -53,6 +53,10 @@ const api = {
   // (房间信息条「打开目录」)。返回 {ok} 或 {ok:false, error}。
   openPath: (targetPath: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("app:open-path", targetPath),
+  // 2026-10-19(产物独立打开): 用系统默认浏览器打开 http(s) 链接,
+  // 避免产物链接把 PA 主窗口导航成白屏。
+  openExternal: (url: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("app:open-external", url),
 };
 
 contextBridge.exposeInMainWorld("pa", api);

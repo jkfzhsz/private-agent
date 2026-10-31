@@ -4,6 +4,14 @@
 import { useState } from "react";
 
 import FilePanel from "./FilePanel";
+import { toast } from "./Toast";
+
+// 2026-10-19(蒋先生反馈: 产物栏点击白屏 file_not_found):
+// 旧实现用 <a href download> 指向 http://127.0.0.1:8765/files/outputs/xxx。
+// Chromium 对跨源链接忽略 download 属性 → 主窗口直接导航到该地址，后端返回
+// JSON 404 就变成整窗白屏。现在改为「点击 → 定位本地绝对路径 → 系统默认
+// 程序打开」，PA 窗口不再承载任何产物导航。
+const API_BASE = "http://127.0.0.1:8765";
 
 // 2026-08-10: 右侧面板固定宽度两态(展开/折叠), 取消外部拖拽调宽
 // 与左栏 Sidebar 对称: 折叠宽度均为 44px
@@ -16,6 +24,48 @@ export interface Artifact {
   type: "image" | "file";
   url: string;
   name: string;
+  /** 2026-10-19: 回答文本中抽取到的原始路径(相对/绝对均可), 优先用于定位本地文件 */
+  path?: string;
+}
+
+/** 请求后端把产物解析成本地绝对路径; 失败返回 null。 */
+async function resolveLocalPath(a: Artifact): Promise<string | null> {
+  const qs = new URLSearchParams({ name: a.name });
+  if (a.path) qs.set("path", a.path);
+  try {
+    const resp = await fetch(`${API_BASE}/files/resolve?${qs.toString()}`, { cache: "no-store" });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { path?: string };
+    return typeof data.path === "string" && data.path ? data.path : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 独立打开产物。返回 null 表示成功，否则返回面向用户的原因。 */
+async function openArtifact(a: Artifact): Promise<string | null> {
+  const bridge = window.pa;
+  const localPath = await resolveLocalPath(a);
+
+  // 2026-10-19 修订: 解析不到本地文件时不再回退浏览器 —— URL 大概率同样 404，
+  // 用户只会看到"浏览器打开失败"，比明确报错更难排查。
+  if (!localPath) {
+    return "未找到该产物的本地文件（可能已移动或删除）";
+  }
+  if (!bridge?.openPath) {
+    const win = window.open(a.url, "_blank", "noopener");
+    return win !== null ? null : "无法打开文件";
+  }
+
+  const opened = await bridge.openPath(localPath);
+  if (opened.ok) return null;
+
+  // 仅当系统没有关联程序时(文件确实存在)才回退外部浏览器
+  if (bridge.openExternal) {
+    const external = await bridge.openExternal(a.url);
+    if (external.ok) return null;
+  }
+  return `系统默认程序打开失败：${opened.error ?? "unknown"}`;
 }
 
 export default function ArtifactPanel({
@@ -31,6 +81,18 @@ export default function ArtifactPanel({
   width?: number;
 }): JSX.Element {
   const [tab, setTab] = useState<"artifacts" | "files">("artifacts");
+  const [opening, setOpening] = useState<string | null>(null);
+
+  const handleOpen = async (a: Artifact): Promise<void> => {
+    if (opening) return; // 防重复点击触发多个外部窗口
+    setOpening(a.url);
+    try {
+      const err = await openArtifact(a);
+      if (err) toast.error(`${a.name}：${err}`);
+    } finally {
+      setOpening(null);
+    }
+  };
 
   return (
     <aside
@@ -140,11 +202,22 @@ export default function ArtifactPanel({
           {artifacts.map((a) => (
             <div
               key={a.url}
+              role="button"
+              tabIndex={0}
+              onClick={() => void handleOpen(a)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  void handleOpen(a);
+                }
+              }}
+              title="点击用系统默认程序独立打开"
               style={{
                 borderRadius: "var(--radius-sm)",
                 background: "var(--panel-bg)",
                 overflow: "hidden",
                 border: "1px solid rgba(148,163,184,0.12)",
+                cursor: "pointer",
               }}
             >
               {a.type === "image" ? (
@@ -170,21 +243,20 @@ export default function ArtifactPanel({
                   </span>
                 </div>
               )}
-              <a
-                href={a.url}
-                download={a.name}
+              {/* 2026-10-19: 由 <a href download> 改为纯视觉操作条。
+                  跨源 download 会被 Chromium 忽略并触发主窗口导航(白屏根因),
+                  这里不再产生任何 href, 点击统一交给系统默认程序。 */}
+              <div
                 style={{
-                  display: "block",
                   textAlign: "center",
                   fontSize: 11,
                   color: "#8b5cf6",
                   padding: "6px 0",
-                  textDecoration: "none",
                   borderTop: "1px solid rgba(148,163,184,0.12)",
                 }}
               >
-                下载 {a.name}
-              </a>
+                {opening === a.url ? "正在打开…" : "打开"}
+              </div>
             </div>
           ))}
         </div>

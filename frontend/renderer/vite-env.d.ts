@@ -36,5 +36,7 @@ interface Window {
     pickDirectory?: () => Promise<string | null>;
     // 2026-09-11(会议室 P2): 在系统文件管理器中打开已存在的目录/文件
     openPath?: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
+    // 2026-10-19(产物独立打开): 用系统默认浏览器打开 http(s) 链接
+    openExternal?: (url: string) => Promise<{ ok: boolean; error?: string }>;
   };
 }

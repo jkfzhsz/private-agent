@@ -267,6 +267,20 @@ app.whenReady().then(() => {
     }
   });
 
+  // 2026-10-19(产物独立打开): 用系统默认浏览器打开 http(s) 链接。
+  // 与 open-path 分工: 有本地文件的产物走 openPath(系统默认程序),
+  // 拿不到本地路径时退回 openExternal(外部浏览器), 二者都不在 PA 内导航。
+  ipcMain.handle("app:open-external", async (_event, url: string) => {
+    try {
+      const u = String(url ?? "").trim();
+      if (!/^https?:\/\//i.test(u)) return { ok: false, error: "invalid_url" };
+      await shell.openExternal(u);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
+  });
+
   bootstrap().catch((err: unknown) => {
     console.error("[main] Failed to start sidecar:", err);
     void dialog.showMessageBox({
