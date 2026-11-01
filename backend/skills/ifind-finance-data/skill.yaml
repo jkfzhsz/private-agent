@@ -1,0 +1,33 @@
+name: ifind-finance-data
+version: "1.5.0"
+description: "同花顺iFinD金融数据查询: A股/基金/债券/港美股/指数板块/期货期权/宏观与行业经济指标/新闻公告/工商企业/法律数据; 支持自然语言取数、智能选股选基、实时与高频行情"
+scenario: data_analysis
+author: "iFinD (同花顺)"
+created_at: "2026-11-01"
+enabled: true
+display_name: "同花顺 iFinD 金融数据"
+tags: ["金融数据", "行情", "股票", "基金", "债券", "宏观", "公告", "企业信息"]
+
+dependencies:
+  tools:
+    - name: code_execution
+      safety_level_override: elevated
+    - name: file_read
+      safety_level_override: safe
+
+permissions:
+  allow_file_write: true
+  allow_network: true
+  sandbox_enabled: true
+  max_file_size_mb: 50
+
+knowledge_base:
+  enabled: false
+  auto_retrieve: false
+
+examples:
+  enabled: false
+  max_examples: 0
+  inject_to: frozen_zone
+
+max_frozen_token: 3000
