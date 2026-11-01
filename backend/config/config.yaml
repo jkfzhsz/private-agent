@@ -359,8 +359,15 @@ tools:
   # 对话流畅度优化(方向一): 每轮动态 top-N 工具注入(避免全量 schema)
   tool_selection:
     enabled: true
-    strategy: "keyword_score"  # 关键词/描述匹配(确定性)
-    top_n: 15                  # 每轮注入上限(工具 schema ~2-3k token)
+    strategy: "keyword_score"  # 关键词/描述匹配 + 跨语言别名(确定性)
+    # 2026-11-01 修正注释: 原文写"工具 schema ~2-3k token", 实测高估约 10 倍
+    # (曾导致锚点瘦身评估的收益高估 12 倍)。真实体积(OpenAI tools 格式序列化):
+    #   mempalace 45 个 = 30,823 字符 ≈ 9.6k token(平均 214 token/工具)
+    #   内置 13 个     =  8,859 字符 ≈ 2.8k token
+    # 注意: 锚点现为 58 个, 已远超本值; `max(1, top_n-锚点数)` 兜底为 1,
+    # 故**本项当前不生效**(实际每轮注入 = 锚点数 + 1)。调整锚点时必须同步调本值,
+    # 否则配置与行为长期脱节(见 docs/assess-2026-11-01-anchor-slimming.md)。
+    top_n: 15
     min_pool_size: 8           # 池内工具 ≤ 8 时全量注入(小池无需裁剪)
     always_include:            # 锚点: 无条件注入(支持 fnmatch 通配, V1.5.1)
       - "code_execution"
@@ -372,6 +379,102 @@ tools:
       - "mcp__Searchpin__*"
       # 0.5.0 M1: 记忆按需检索(全局其他内容/归档召回)无条件注入
       - "memory_search"
+      # 2026-11-01(P0 兜底): 按需访问入口 —— 选择器让某工具落选、或某 server
+      # 未装配时, 模型仍可自救: list(发现工具索引) / exec(零上下文直接调用) /
+      # assemble(装回会话池)。此前只在无涯(monitor)可用, 三个场景窗口没有
+      # 任何兜底通道(代码里无 tool_discover 机制)。
+      - "mcp_browse"
+    # 2026-11-01(缺陷A 修复): 跨语言别名表。
+    # 背景: 分词只做「英文小写词 + 中文 2-gram」重叠, 而 MCP 工具描述实测
+    # **全为英文**(mempalace 45 个含中文 = 0 个) → 中文提问与描述重叠恒 0,
+    # 关键词分恒 0, 排序退化为「按描述长度」——实测与长度降序前 10 名完全一致,
+    # 放它们竞争会选中最没用的工具。此表是显式跨语言通道:
+    #   键 = 工具名(精确, 权重 1.0) 或 fnmatch 通配(整族, 权重 0.6)
+    #   值 = 命中任一关键词即得分
+    # 英文提问仍走原 token 重叠通道(取两者较大值), 零回归。
+    # 维护: 新增 provider/server 后补一条「整族」即可, 不必逐个工具写。
+    keyword_aliases:
+      # ---- 记忆宫殿(整族兜底: 先把记忆族抬到其他 server 之上) ----
+      "mcp__mempalace__*":
+        ["记忆", "记得", "回忆", "之前", "上次", "以前", "过去", "复盘",
+         "存档", "抽屉", "记忆宫殿", "知识图谱", "忘了", "提过", "存一下"]
+      # ---- L0 召回主干 ----
+      "mcp__mempalace__mempalace_search":
+        ["搜记忆", "查记忆", "回忆一下", "找找之前", "我是不是说过", "记忆里"]
+      "mcp__mempalace__mempalace_get_drawer":
+        ["那条记忆", "抽屉内容", "第几个抽屉", "完整内容"]
+      "mcp__mempalace__mempalace_list_drawers":
+        ["列出抽屉", "有哪些记忆", "记忆清单", "记忆列表"]
+      "mcp__mempalace__mempalace_kg_query":
+        ["持仓", "仓位", "我的资产", "我的偏好", "实体关系", "事实查询", "图谱里"]
+      "mcp__mempalace__mempalace_status":
+        ["记忆状态", "宫殿概况", "记得多少"]
+      "mcp__mempalace__mempalace_get_taxonomy":
+        ["记忆结构", "分类结构", "宫殿结构"]
+      "mcp__mempalace__mempalace_list_wings":
+        ["哪些分区", "wing 列表", "几个分区", "所有分区"]
+      "mcp__mempalace__mempalace_list_rooms":
+        ["房间列表", "有哪些房间", "哪些 room"]
+      # ---- L1 固化 ----
+      "mcp__mempalace__mempalace_add_drawer":
+        ["记住这个", "存进记忆", "记下来", "归档", "存到宫殿"]
+      "mcp__mempalace__mempalace_checkpoint":
+        ["保存这次会话", "存一下这次", "会话存档", "整段保存"]
+      "mcp__mempalace__mempalace_update_drawer":
+        ["修正抽屉", "改抽屉", "更新那条记忆", "写错了"]
+      "mcp__mempalace__mempalace_kg_add":
+        ["加一条事实", "记录一个事实", "记个事实"]
+      # ---- L2 维护纠错(记忆能否被修正的关键) ----
+      "mcp__mempalace__mempalace_kg_invalidate":
+        ["失效", "过期了", "不再成立", "作废", "已经结束"]
+      "mcp__mempalace__mempalace_kg_supersede":
+        ["变更了", "替换成", "改成新的", "更新为", "以新的为准"]
+      "mcp__mempalace__mempalace_kg_timeline":
+        ["时间线", "按时间顺序", "变化过程", "先后顺序"]
+      "mcp__mempalace__mempalace_kg_stats":
+        ["图谱统计", "多少事实", "实体统计"]
+      "mcp__mempalace__mempalace_check_duplicate":
+        ["是不是重复", "有没有存过", "查重"]
+      "mcp__mempalace__mempalace_delete_drawer":
+        ["删掉", "删除抽屉", "误存", "删了这条"]
+      "mcp__mempalace__mempalace_delete_by_source":
+        ["按来源删除", "来源删", "这个文件挖的"]
+      "mcp__mempalace__mempalace_sync":
+        ["同步", "剪枝", "清理无源"]
+      "mcp__mempalace__mempalace_mine":
+        ["挖掘目录", "导入目录", "把文件夹挖进来"]
+      "mcp__mempalace__mempalace_reconnect":
+        ["重连宫殿", "重新连接记忆"]
+      "mcp__mempalace__mempalace_diary_write":
+        ["写日记", "记日记", "今天的日记", "日记写"]
+      "mcp__mempalace__mempalace_diary_read":
+        ["看日记", "读日记", "日记里", "之前写的日记"]
+      # ---- L3 图导航 ----
+      "mcp__mempalace__mempalace_traverse":
+        ["顺着关联", "图遍历", "房间出发"]
+      "mcp__mempalace__mempalace_follow_tunnels":
+        ["顺着隧道", "隧道连着"]
+      "mcp__mempalace__mempalace_find_tunnels":
+        ["哪些隧道", "找隧道", "跨域关联"]
+      "mcp__mempalace__mempalace_create_tunnel":
+        ["建隧道", "建立隧道", "连通两个"]
+      "mcp__mempalace__mempalace_list_tunnels":
+        ["隧道列表", "所有隧道"]
+      "mcp__mempalace__mempalace_graph_stats":
+        ["图统计", "隧道统计"]
+      # ---- 搜索(正文抓取) ----
+      "mcp__Searchpin__*": ["抓取网页", "网页正文", "读这个链接", "打开链接"]
+      # ---- iFinD 金融数据(server 启用后即刻可用) ----
+      "mcp__hexin-ifind-ds-*":
+        ["行情", "股价", "财报", "宏观", "经济数据", "债券", "基金", "指数",
+         "研报", "公告", "汇率", "同花顺", "iFinD"]
+      # ---- 代码图谱 ----
+      "mcp__codegraph__*": ["代码结构", "调用关系", "代码图谱"]
+      # ---- 内置工具(部分描述为英文, 补中文可检索面) ----
+      "memory_search": ["我的偏好", "我记得", "之前说过", "个人背景", "我的习惯"]
+      "memory_save": ["记住", "记一下", "别忘了"]
+      "web_search": ["搜索", "查一下", "最新消息", "新闻", "联网", "网上"]
+      "search_knowledge": ["知识库", "文档里", "资料库"]
   web_search:
     # 2026-10-27: 单后端 → 有序后端链(按序尝试, 第一个成功即返回)。
     # 动机: 旧配置 bing 单后端(bing HTML 解析已退化, 不同 query 返回逐字节
