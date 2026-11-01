@@ -569,6 +569,35 @@ async def _resolve_harness_tool_descriptions(
 _ALWAYS_AVAILABLE_TOOLS = {"memory_save", "memory_search", "system_capabilities"}
 
 
+def _ensure_scene_fallback_tools(tools: list) -> list:
+    """场景会话工具池补 mcp_browse(按需访问兜底入口)。
+
+    2026-11-01(P0, 见 docs/assess-2026-11-01-anchor-slimming.md):
+    场景会话(子瞻/白圭/清和)此前**没有任何**「把工具装回来」的通道 ——
+    MCP_MANAGER_TOOLS 只在 monitor 装配, 而选择器一旦让某工具落选、或某
+    server 未装配, 模型就永久看不见它(代码里无 tool_discover 机制)。
+
+    仅下放 mcp_browse, **不放开 mcp_server_add**(后者是改配置的写操作):
+      action=list           → 已启用 server 的工具索引(可发现)
+      action=exec           → 直接调用某工具, 定义不进上下文(零 schema 开销)
+      action=assemble/remove → 装回/移除(走既有权限确认通道)
+
+    幂等: 已在池中则不重复追加。调用点须放在 frozen_tools 之后 ——
+    mcp_browse 不进 frozen_tools, 不参与 frozen_hash, 无冻结区重建影响。
+
+    Args:
+        tools: 当前会话已装配的工具列表。
+
+    Returns:
+        原列表(已含 mcp_browse)或追加后的新列表。
+    """
+    from private_agent.tools.builtins.mcp_config_manager import MCP_BROWSE_TOOL
+
+    if any(getattr(t, "name", None) == MCP_BROWSE_TOOL.name for t in tools):
+        return tools
+    return [*tools, MCP_BROWSE_TOOL]
+
+
 async def _get_frozen_tools(cfg, session_id: int, conn):
     """内置工具按 skill 白名单过滤(与 activate_skill 完全同源)。
 
@@ -1787,7 +1816,11 @@ async def _handle_user_message(
                     },
                 }
             else:
-                tools = frozen_tools + await _get_mcp_manager().get_tools(cfg)
+                # 2026-11-01(P0 兜底): 场景会话补 mcp_browse —— 见
+                # _ensure_scene_fallback_tools 的说明与评估文档。
+                tools = _ensure_scene_fallback_tools(
+                    frozen_tools + await _get_mcp_manager().get_tools(cfg)
+                )
             # B-1(2026-08-15): compress_now 工具条件注册(config
             # context.compression.compress_now_tool, 默认 false = 不注册)。
             # 不进 frozen_tools → 不影响 frozen hash(工具演进不触发重建)。

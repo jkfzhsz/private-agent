@@ -353,6 +353,10 @@ async def get_session_tools_assembly(session_id: int):
                     "delegate_subtask",
                 ],
                 "anchor_tools": anchor_tools,
+                # 2026-11-01(P0 兜底): 场景会话也装配 mcp_browse(按需访问入口),
+                # 此前仅 monitor 可用 —— 三个场景窗口没有任何「把工具装回来」
+                # 的通道。此字段让装配视图与实际一致(视图原先只反映 monitor)。
+                "fallback_tools": [] if kind == "monitor" else ["mcp_browse"],
             }
         finally:
             await conn.close()
