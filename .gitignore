@@ -94,7 +94,13 @@ backend/backend/
 .git-repair-backup/
 
 # 运行时工具(codegraph 等, 本地安装产物不入库)
-tools/codegraph/
+# 2026-11-01: codegraph → 整目录。接入 iFinD 后 tools/ 达 433MB(含 node_modules
+# 与二进制), 原规则只挡 codegraph/, ifind/ 会裸奔进仓库。
+/tools/
+
+# iFinD skill 本地凭证(2026-11-01: mcp_config.json 含明文 JWT auth_token,
+# 严禁入库; 换 token 时同步检查该文件。.bak 已由 *.bak 规则覆盖)
+backend/skills/ifind-finance-data/mcp_config.json
 # 根目录沙箱产物
 /.sandbox/
 
