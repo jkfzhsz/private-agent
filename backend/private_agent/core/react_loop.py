@@ -386,9 +386,13 @@ class ReactLoop:
         self._tool_schemas = [self._to_schema(t) for t in tools]
         self._round_tool_schemas: list[dict] | None = None
         # 工具选择器: 每轮 turn 开始时对 user_message 求值一次(迭代间固定)
+        # 2026-11-01(锚点瘦身评估第二版 缺陷B): 传 session_id —— ReactLoop 每条
+        # 用户消息新建, 使用计数若绑在实例上则打分时永远是空 Counter
+        # (select 在轮次开始、record_usage 在执行期), usage_score 恒 0。
+        # 传 session_id 后计数按会话共享, 跨轮累积才真正生效。
         from private_agent.tools.selector import ToolSelector
 
-        self._tool_selector = ToolSelector(cfg or {})
+        self._tool_selector = ToolSelector(cfg or {}, session_id=session_id)
         # 保险箱: 工具配对 400 回退计数(单轮内最多 2 次)
         self._pairing_rollbacks = 0
         self._conn = conn
