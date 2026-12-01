@@ -77,10 +77,15 @@ async def test_monitor_tables_created(schema):
 
 
 async def test_collect_once_inserts_metrics(conn):
-    """collect_once 采集并落库(含运行时计数器)。"""
+    """collect_once 采集并落库(ws_conns 走运行时计数器, 服务三项走 DB 聚合)。
+
+    2026-12-01 语义变更: active_turns / provider_ok / provider_fail 不再读
+    runtime_stats(全仓无写入点, 自上线起恒为 0 的假数据), 改为从
+    react_events 聚合。因此 runtime_stats 里塞值只影响 ws_conns。
+    """
     collector = MetricsCollector(db=None, interval_sec=60)
     collector.runtime_stats["ws_conns"] = 2.0
-    collector.runtime_stats["active_turns"] = 1.0
+    collector.runtime_stats["active_turns"] = 1.0  # 不再生效, 见下断言
     metrics = await collector.collect_once(conn)
     assert "ws_conns" in metrics
     assert metrics["ws_conns"] == 2.0
@@ -90,12 +95,62 @@ async def test_collect_once_inserts_metrics(conn):
     )
     names = {r["name"]: r["value"] for r in rows}
     assert names["ws_conns"] == 2.0
-    assert names["active_turns"] == 1.0
+    # 空库无 react_events → 聚合结果 0; 关键断言: 不取 runtime_stats 的 1.0
+    assert names["active_turns"] == 0.0
+    assert "provider_ok" in names and "provider_fail" in names
     # kind=system 必须有 ws_conns
     kinds = await conn.fetch(
         "SELECT DISTINCT kind FROM system_metrics"
     )
     assert "system" in {r["kind"] for r in kinds}
+
+
+async def test_service_metrics_from_events(conn):
+    """服务级三项从 react_events 聚合(2026-12-01 新增链路)。
+
+    - active_turns: 5 分钟内 thinking/delta/tool_call/tool_result 的会话数
+    - provider_ok:   30 分钟内 token_usage 条数
+    - provider_fail: 30 分钟内 error 且 stage=resilience 的条数
+    """
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    sid1 = await conn.fetchval(
+        "INSERT INTO sessions (title, model_id) VALUES ('s1', 'mock') RETURNING id"
+    )
+    sid2 = await conn.fetchval(
+        "INSERT INTO sessions (title, model_id) VALUES ('s2', 'mock') RETURNING id"
+    )
+    # 会话1: 两个活动事件 + 一条成功用量 + 一条 resilience 失败
+    for et, payload in (
+        ("thinking", "{}"),
+        ("delta", "{}"),
+        ("token_usage", '{"input_tokens": 10, "total_tokens": 20}'),
+        ("error", '{"stage": "resilience"}'),
+    ):
+        await conn.execute(
+            "INSERT INTO react_events (session_id, turn, event_type, payload, created_at) "
+            "VALUES ($1, 1, $2, $3, now())",
+            sid1, et, payload,
+        )
+    # 会话2: 只有成功用量(不计入 active)
+    await conn.execute(
+        "INSERT INTO react_events (session_id, turn, event_type, payload, created_at) "
+        "VALUES ($1, 1, 'token_usage', $2, now())",
+        sid2, '{"input_tokens": 5, "total_tokens": 5}',
+    )
+    # 窗口外事件(6 分钟前)不应计入 active_turns
+    await conn.execute(
+        "INSERT INTO react_events (session_id, turn, event_type, payload, created_at) "
+        "VALUES ($1, 1, 'delta', '{}', now() - interval '6 minutes')",
+        sid2,
+    )
+
+    collector = MetricsCollector(db=None, interval_sec=60)
+    svc = await collector._aggregate_service_metrics(conn, now)
+    assert svc["active_turns"] == 1.0, "只有会话1在 5 分钟窗口内有活动"
+    assert svc["provider_ok"] == 2.0
+    assert svc["provider_fail"] == 1.0
 
 
 async def test_collect_session_metrics(conn):
@@ -148,6 +203,35 @@ async def test_latest_summary(conn):
     summary = await collector.latest_summary(conn, since_hours=1)
     assert summary.startswith("[System Metrics]")
     assert "ws" in summary
+
+
+async def test_latest_summary_takes_newest_value(conn):
+    """latest_summary 必须取窗口内**最新**一条, 而非最旧(2026-12-01 回归)。
+
+    原实现: query() 是 ORDER BY ts DESC, 循环里无条件 `latest[name] = value`,
+    最后一次赋值落在**最旧**一条上。后果是开机瞬间 cpu 99% 的冷启动峰值
+    长期冒充"当前值"(实测注入 99.2%, psutil 现采 33.6%), 不报错、不异常,
+    只能靠现场实采对比才发现。本测试锁死取值方向。
+    """
+    await conn.execute(
+        "INSERT INTO system_metrics (ts, kind, name, value, meta) "
+        "VALUES (now() - interval '40 minutes', 'system', 'cpu_percent', 99.2, '{}')"
+    )
+    await conn.execute(
+        "INSERT INTO system_metrics (ts, kind, name, value, meta) "
+        "VALUES (now() - interval '3 minutes', 'system', 'cpu_percent', 21.0, '{}')"
+    )
+    await conn.execute(
+        "INSERT INTO system_metrics (ts, kind, name, value, meta) "
+        "VALUES (now() - interval '2 minutes', 'system', 'cpu_percent', 23.0, '{}')"
+    )
+    collector = MetricsCollector(db=None)
+    summary = await collector.latest_summary(conn, since_hours=1)
+    # 2026-12-01: 主值改为最近 15 样本 P50(抗瞬时尖峰), 旧峰值只允许出现在
+    # "(峰值 X%)" 里, 不能再冒充"当前值"。99.2 是 40 分钟前的冷启动峰值。
+    assert "cpu 中位 23%" in summary
+    assert "峰值 99%" in summary
+    assert "cpu 99%" not in summary
 
 
 # ── 监控工具 ─────────────────────────────────────────────────────────────
