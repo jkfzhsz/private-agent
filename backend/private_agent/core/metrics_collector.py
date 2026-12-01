@@ -27,6 +27,28 @@ DEFAULT_INTERVAL_SEC = 60.0
 METRICS_RETENTION_HOURS = 72
 # 每轮采集批量写入上限(防慢连接拖垮采集)
 BATCH_INSERT_LIMIT = 200
+# 采集单实例锁 key(advisory lock 固定值, 全库唯一即可)
+_ADVISORY_LOCK_KEY = 0x50415F4D  # "PA_M"
+
+# ── 模块级单例(2026-12-01) ────────────────────────────────────────────────
+# 原通道是 app.state.metrics_collector。实测该通道是有效的(ws_conns 恒为 1
+# 证明 ws_endpoint 里的 collector 非 None), 但工具 handler 里靠
+# `from private_agent.main import app` 取实例, 隐含依赖"handler 必在主进程"
+# 这一前提 —— 子代理/子进程场景会拿到一个未跑 lifespan 的空 app。模块级
+# 访问器与进程共存亡, 不依赖任何 app 对象身份, 供工具 handler 与 ReactLoop
+# 共用。
+_INSTANCE: "MetricsCollector | None" = None
+
+
+def set_collector(collector: "MetricsCollector | None") -> None:
+    """注册采集器单例(main.py lifespan 启动时调用)。"""
+    global _INSTANCE
+    _INSTANCE = collector
+
+
+def get_collector() -> "MetricsCollector | None":
+    """取采集器单例; 未初始化返回 None(调用方需自行降级)。"""
+    return _INSTANCE
 
 
 class MetricsCollector:
@@ -50,6 +72,34 @@ class MetricsCollector:
         self._last_run: datetime | None = None
 
     async def collect_once(self, conn: asyncpg.Connection) -> dict[str, float]:
+        """采集一次并落库(单实例守卫), 返回本次指标 dict。
+
+        2026-12-01: 观测到同一分钟出现 32 行(其余 16 行)的并发写窗口 —— 多个
+        进程/lifespan 重入都会跑调度任务, 同 (ts,name) 被重复写入。用 PG advisory
+        lock 保证任一时点只有一个实例写库; 拿不到锁直接跳过本轮(下周期再采),
+        不排队不阻塞。锁不可用时降级放行, 不因监控自身故障影响主流程。
+        """
+        try:
+            got = await conn.fetchval(
+                "SELECT pg_try_advisory_lock($1)", _ADVISORY_LOCK_KEY
+            )
+        except Exception as e:  # noqa: BLE001 - 锁机制不可用则降级放行
+            logger.debug("metrics: advisory lock 不可用, 降级放行: %s", e)
+            got = True
+        if not got:
+            logger.debug("metrics: 另一实例正在采集, 跳过本轮")
+            return {}
+        try:
+            return await self._collect_once_impl(conn)
+        finally:
+            try:
+                await conn.execute(
+                    "SELECT pg_advisory_unlock($1)", _ADVISORY_LOCK_KEY
+                )
+            except Exception:  # noqa: BLE001 - 连接已断则由 PG 自动回收
+                pass
+
+    async def _collect_once_impl(self, conn: asyncpg.Connection) -> dict[str, float]:
         """采集一次并落库, 返回本次指标 dict(供测试断言/即时 system_status)。"""
         now = datetime.now(timezone.utc)
         rows: list[tuple[str, str, float, dict]] = []
@@ -59,7 +109,10 @@ class MetricsCollector:
             import psutil
 
             vm = psutil.virtual_memory()
-            rows.append(("system", "cpu_percent", psutil.cpu_percent(interval=0.2), {}))
+            # 2026-12-01: 0.2s 窗口只取瞬时切片 —— 无涯自身跑一次诊断(sandbox-center
+            # 57% + python 25%)即可把读数顶到 100% 并落库, 而 8 核空闲实为 712%。
+            # 采集周期 60s, 改用 1s 区间均值, 多花的 0.8s 可忽略。
+            rows.append(("system", "cpu_percent", psutil.cpu_percent(interval=1.0), {}))
             rows.append(("system", "ram_used_mb", round(vm.used / 1024 / 1024, 1), {}))
             rows.append(("system", "ram_percent", vm.percent, {}))
             rows.append(("system", "process_count", float(len(psutil.pids())), {}))
@@ -68,9 +121,24 @@ class MetricsCollector:
         except Exception as e:  # noqa: BLE001
             logger.warning("metrics: psutil 采集失败: %s", e)
 
-        # ── 服务级(运行时计数器) ─────────────────────────────────────────
-        for name in ("ws_conns", "active_turns", "provider_ok", "provider_fail"):
-            rows.append(("system", name, float(self.runtime_stats.get(name, 0.0)), {}))
+        # ── 服务级 ───────────────────────────────────────────────────────
+        # ws_conns 用运行时计数器(WS 连接增减只在内存里有意义)。
+        # active_turns / provider_ok / provider_fail 2026-12-01 起改从
+        # react_events 聚合 —— 原实现只声明了这三个 key, 全仓无任何写入点,
+        # 自 0.5.0 上线起恒为 0(假数据)。改 DB 聚合的附带好处: 重启不清零,
+        # 且与 tool_calls 共用窗口, 指标之间可比。
+        rows.append(
+            ("system", "ws_conns", float(self.runtime_stats.get("ws_conns", 0.0)), {})
+        )
+        try:
+            for name, value in (await self._aggregate_service_metrics(conn, now)).items():
+                rows.append(("system", name, value, {}))
+        except Exception as e:  # noqa: BLE001 - 聚合失败降级, 不中断采集
+            logger.warning("metrics: 服务级聚合失败, 回退运行时计数器: %s", e)
+            for name in ("active_turns", "provider_ok", "provider_fail"):
+                rows.append(
+                    ("system", name, float(self.runtime_stats.get(name, 0.0)), {})
+                )
 
         # ── 会话级(react_events 聚合: 最近 30 分钟) ─────────────────────
         try:
@@ -180,6 +248,55 @@ class MetricsCollector:
             d["cache_hit_rate"] = round(d["cached_tokens"] / inp, 4) if inp > 0 else 0.0
         return agg
 
+    async def _aggregate_service_metrics(
+        self,
+        conn: asyncpg.Connection,
+        now: datetime,
+    ) -> dict[str, float]:
+        """聚合全局服务级指标(不按会话拆分)。
+
+        2026-12-01: 取代从未被写入的 runtime_stats 三项。三项语义:
+
+        - active_turns: 最近 5 分钟仍有活动事件的会话数(近似"在跑的轮次")。
+          窗口取 5 分钟而非 1 分钟 —— 单次长模型调用可能 2~3 分钟不产事件,
+          窗口太窄会把正在跑的轮次误判为 0。
+        - provider_ok: 最近 30 分钟 token_usage 事件数(每次成功调用落一条),
+          窗口与 tool_calls / tool_failures 对齐, 便于横向比较。
+        - provider_fail: 同窗口 error 事件中 stage=resilience 的条数 ——
+          即"模型链全灭"(判据见 10-27 vision 空链诊断)。
+
+        Returns:
+            {active_turns, provider_ok, provider_fail}
+        """
+        active = await conn.fetchval(
+            """
+            SELECT COUNT(DISTINCT session_id)
+            FROM react_events
+            WHERE created_at >= $1
+              AND session_id IS NOT NULL
+              AND event_type IN ('thinking', 'delta', 'tool_call', 'tool_result')
+            """,
+            now - timedelta(minutes=5),
+        )
+        row = await conn.fetchrow(
+            """
+            SELECT
+              COUNT(*) FILTER (WHERE event_type = 'token_usage') AS ok,
+              COUNT(*) FILTER (
+                WHERE event_type = 'error'
+                  AND (payload::jsonb ->> 'stage') = 'resilience'
+              ) AS fail
+            FROM react_events
+            WHERE created_at >= $1
+            """,
+            now - timedelta(minutes=30),
+        )
+        return {
+            "active_turns": float(active or 0),
+            "provider_ok": float(row["ok"] or 0) if row is not None else 0.0,
+            "provider_fail": float(row["fail"] or 0) if row is not None else 0.0,
+        }
+
     async def query(
         self,
         conn: asyncpg.Connection,
@@ -236,16 +353,40 @@ class MetricsCollector:
         )
         if not rows:
             return ""
-        # 按 name 聚合最近值(取最后一条)
+        # 按 name 聚合最近值 —— query() 是 ORDER BY ts DESC, 首条即最新,
+        # 因此只收首次出现的值。
+        # 2026-12-01 修复: 原实现 `latest[name] = value` 无条件覆盖, 循环结束后
+        # 留下的是窗口内**最旧**一条。开机瞬间 cpu 99% 的冷启动峰值因此长期
+        # 冒充"当前值"(实测注入 99.2%, 而 psutil 现采 33.6%), 且数值看着像
+        # 正常峰值, 不报错、不异常, 极难察觉 —— 直到它与实采对比。
         latest: dict[str, float] = {}
+        by_name: dict[str, list[float]] = {}
         for r in rows:
-            latest[r["name"]] = r["value"]
+            if r["name"] not in latest:
+                latest[r["name"]] = r["value"]
+            by_name.setdefault(r["name"], []).append(float(r["value"]))
+        # 2026-12-01(指标可信化): 单点值仍会被瞬时尖峰污染 —— 无涯自身跑一次诊断
+        # 就能把 cpu_percent 顶到 100% 并写库, 而 8 核实际空闲 712%。比率类(cpu/ram)
+        # 改报窗口 P50 中位数 + 峰值, 反映稳态; 状态量(ws_conns/active_turns)与计数类
+        # (tool_failures/total_tokens)仍用最新值, 中位数对它们无意义。
+        def _p50(vals: list[float]) -> float:
+            s = sorted(vals)
+            m = len(s) // 2
+            return s[m] if len(s) % 2 else (s[m - 1] + s[m]) / 2.0
+
         parts: list[str] = []
         for name, value in latest.items():
             if name == "cpu_percent":
-                parts.append(f"cpu {value:.0f}%")
+                # 只取最近 15 个样本(约 15 分钟): 窗口取满 1 小时会把一小时前的
+                # 满载拖进中位数, 反映不了当下; 15 条足以平滑单次尖峰。
+                vals = (by_name.get(name) or [value])[:15]
+                parts.append(
+                    f"cpu 中位 {_p50(vals):.0f}% (峰值 {max(vals):.0f}%)"
+                )
             elif name == "ram_percent":
-                parts.append(f"ram {value:.0f}%")
+                parts.append(
+                    f"ram 中位 {_p50((by_name.get(name) or [value])[:15]):.0f}%"
+                )
             elif name == "ws_conns":
                 parts.append(f"ws {value:.0f} 连接")
             elif name == "active_turns":
