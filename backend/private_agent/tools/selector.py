@@ -44,6 +44,15 @@ _SESSION_USAGE_MAX = 256
 _ALIAS_EXACT_SCORE = 1.0
 _ALIAS_PATTERN_SCORE = 0.6
 
+# fnmatch 通配字符。用于区分「精确点名」与「整族通配」——never_include 的
+# 别名豁免只认前者(见 ToolSelector._alias_exact_hits)。
+_GLOB_CHARS = ("*", "?", "[")
+
+
+def _is_glob(s: str) -> bool:
+    """字符串是否含 fnmatch 通配符。"""
+    return any(c in s for c in _GLOB_CHARS)
+
 
 def _session_usage(session_id: object) -> Counter[str]:
     """取(或创建)指定会话的使用计数(有界 LRU)。"""
@@ -90,6 +99,17 @@ class ToolSelector:
         self.min_pool_size = max(1, int(sel.get("min_pool_size", 8)))
         always = sel.get("always_include", [])
         self.always_include = {str(a) for a in always} if always else set()
+        # 2026-11-01(P2 锚点分层): 显式排除表 —— 匹配的工具**不参与注入**,
+        # 但仍留在工具池里(_find_tool 可执行, mcp_browse exec 也可调用),
+        # 需要时模型明确请求仍能跑, 只是不再白占 schema 与竞争席位。
+        # 动机: 中文提问命中不了英文描述时, 竞争席位按「描述长度」排序,
+        # 描述最长的无用工具会霸占席位 —— 实测(top_n=30, 池 62)6 个竞争
+        # 席位里有 5 个长期固定为 mempalace_kg_supersede / traverse / mine /
+        # delete_by_source / diary_write(合计 4,750 字符 ≈ 1,484 token),
+        # 无论提问是什么都在, 只有第 1 席在真正竞争。
+        # never 优先级高于 always(显式排除更强), 防止两表冲突时行为含糊。
+        never = sel.get("never_include", [])
+        self.never_include = {str(a) for a in never} if never else set()
         # 2026-11-01(缺陷 A): 跨语言别名表 {工具名或 fnmatch 通配: [关键词]}。
         # 中文提问命中别名即得分, 不再依赖「中文 token 命中英文描述」。
         aliases = sel.get("keyword_aliases", {}) or {}
@@ -154,6 +174,33 @@ class ToolSelector:
         desc_score = min(1.0, len(td.description or "") / 200.0)
         return 0.6 * kw_score + 0.3 * usage_score + 0.1 * desc_score
 
+    def _alias_exact_hits(self, msg_lower: str) -> set[str]:
+        """本轮被「精确点名别名」命中的工具名集合(通配族不算)。
+
+        仅供 never_include 豁免使用: 提问明确点名某工具时, 即使它在
+        never_include 里也应抬回来 —— never 的语义是「不主动常驻」,
+        不是「永不出现」。
+
+        通配族**不参与豁免**: 别名表里有 `mcp__mempalace__*` /
+        `mcp__Searchpin__*` 这类整族通配, 若让它豁免, 13 条 never 会被
+        一次性全部放行, never 机制当场失效(实测确认)。
+        """
+        if not self._aliases or not msg_lower:
+            return set()
+        return {
+            pat for pat, kws in self._aliases.items()
+            if not _is_glob(pat) and any(k in msg_lower for k in kws)
+        }
+
+    def _is_never(self, name: str, exempt: set[str] | None = None) -> bool:
+        """是否被 never_include 显式排除(支持 fnmatch 通配)。
+
+        `exempt` 为本轮精确别名点名的工具名, 命中者不算排除。
+        """
+        if exempt and name in exempt:
+            return False
+        return any(fnmatch.fnmatch(name, pat) for pat in self.never_include)
+
     def select(self, tools: list[ToolDef], user_message: str) -> list[ToolDef]:
         """从工具池挑选本轮注入子集(保持工具池原始顺序)。
 
@@ -168,19 +215,29 @@ class ToolSelector:
             return tools
         query_tokens = _tokenize(user_message)
         msg_lower = (user_message or "").lower()
+        # 2026-11-01(P2-B): 精确别名点名的工具豁免 never_include(通配族不豁免)
+        exempt = self._alias_exact_hits(msg_lower)
         # 内核工具 + always_include 配置 → 锚点集合
         # V1.5.1(2026-08-07 修复): always_include 支持 fnmatch 通配前缀
         # (如 "mcp__mempalace__*"), 使记忆/搜索类 server 的整组工具无条件
         # 注入 —— 修复 "LLM 看不到 mempalace/Searchpin 工具→返回空" 的注入层
         # 裁剪根因(top-15 竞争把关键工具挤出模型可见集)。
+        # 2026-11-01(P2): never_include 优先于一切 —— 被排除的工具既不做锚点
+        # 也不参与竞争, 但仍留在池里可供明确调用。
+        # 2026-11-01(P2-B): 例外 —— 提问精确点名(别名 1.0)的工具豁免 never,
+        # 一轮到位; 否则「写日记」这类明确指令要退化到 mcp_browse exec 多跑一轮。
         anchors = [
             t for t in tools
-            if any(fnmatch.fnmatch(t.name, pat) for pat in self.always_include)
-            or getattr(t, "is_kernel", True)
+            if not self._is_never(t.name, exempt)
+            and (
+                any(fnmatch.fnmatch(t.name, pat) for pat in self.always_include)
+                or getattr(t, "is_kernel", True)
+            )
         ]
         rest = [
             t for t in tools
-            if not any(fnmatch.fnmatch(t.name, pat) for pat in self.always_include)
+            if not self._is_never(t.name, exempt)
+            and not any(fnmatch.fnmatch(t.name, pat) for pat in self.always_include)
             and not getattr(t, "is_kernel", True)
         ]
         ranked = sorted(

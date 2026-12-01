@@ -360,23 +360,60 @@ tools:
   tool_selection:
     enabled: true
     strategy: "keyword_score"  # 关键词/描述匹配 + 跨语言别名(确定性)
-    # 2026-11-01 修正注释: 原文写"工具 schema ~2-3k token", 实测高估约 10 倍
-    # (曾导致锚点瘦身评估的收益高估 12 倍)。真实体积(OpenAI tools 格式序列化):
-    #   mempalace 45 个 = 30,823 字符 ≈ 9.6k token(平均 214 token/工具)
-    #   内置 13 个     =  8,859 字符 ≈ 2.8k token
-    # 注意: 锚点现为 58 个, 已远超本值; `max(1, top_n-锚点数)` 兜底为 1,
-    # 故**本项当前不生效**(实际每轮注入 = 锚点数 + 1)。调整锚点时必须同步调本值,
-    # 否则配置与行为长期脱节(见 docs/assess-2026-11-01-anchor-slimming.md)。
-    top_n: 15
+    # ==========================================================================
+    # 2026-11-01(稳定优先, 蒋先生拍板): 由「锚点分层」回退为**全量注入**。
+    #
+    # 决策依据: 省 token 不是目标, PA 工作稳定才是。分层瘦身的真实代价是
+    # 「模型看不见某个工具」→ 静默降级(不说"我没这工具", 而是找变通: 用
+    # add_drawer 存错地方, 或用 code_execution 直接动 ChromaDB)。这与 10 月底
+    # 「搜索失效→手搓 urllib→死循环」是同一类故障模式。
+    # 蒋先生确认当前无卡顿 → 全量注入的 token 成本可接受。
+    #
+    # 本配置现在只剔除**零损失项**(剔除不带来任何功能缺失):
+    #   1) mempalace L4 多智能体协作协议(9) + L5 规范杂项(3):
+    #      PA 有自己的 events 表与子代理机制, 这套 RFC 003/004 用不上,
+    #      且是全场 schema 最贵的一批(event_list 单条 2,267 字符)。
+    #   2) mcp__Searchpin__web_search: 内置 web_search 后端链首选就是 Searchpin,
+    #      两者完全重复(单条 8,840 字符, 其中 desc 6,959 是一篇检索教程)。
+    # 其余 45 个工具(含此前被 never 掉的 5 个维护类)全部恢复可见。
+    #
+    # 真实体积(OpenAI tools 格式, 含 inputSchema 实测):
+    #   mempalace 45 个 = 30,777 字符; L4(9)=10,031 / L5(3)=995
+    #   Searchpin 2 个 = 10,337 字符 (web_search 8,840 + web_fetch 1,497)
+    #   旧全注入 58 个 = 49,309 字符 ≈ 15,409 token
+    #   现行 45 个 ≈ 29,443 字符 ≈ 9,200 token  (仍省 62%, 但零功能损失)
+    #
+    # top_n 现在是「上限」而非「目标」: 设 200 远大于池大小, 等价全量注入,
+    # 但保留了 never_include 的剔除能力。将来 MCP 增至 100+ 或上下文吃紧,
+    # 把 top_n 调回 30-40 即恢复分层模式(锚点/别名/豁免机制完好可用)。
+    # ==========================================================================
+    top_n: 200                 # 上限 >> 池大小 ⇒ 全量注入(稳定优先)
     min_pool_size: 8           # 池内工具 ≤ 8 时全量注入(小池无需裁剪)
-    always_include:            # 锚点: 无条件注入(支持 fnmatch 通配, V1.5.1)
+    # 锚点: 无条件注入(支持 fnmatch 通配, V1.5.1)
+    # 全量注入下锚点不影响结果(anchor + rest 已覆盖全池), 保留是为了将来把
+    # top_n 调回分层档位时立即可用 —— 记忆系统的读写主干必须无条件可见:
+    # L0 召回主干 8 + L1 固化 4, 缺任一则自我认知断腿或记忆停滞。
+    always_include:
       - "code_execution"
       - "file_read"
       - "file_write"
-      # V1.5.1: 记忆/搜索整组工具无条件注入 —— 修复 top-15 竞争把
-      # mempalace_search/mempalace_kg_query 挤出模型可见集 → LLM 返回空
-      - "mcp__mempalace__*"
-      - "mcp__Searchpin__*"
+      # ---- 记忆宫殿 L0 召回主干(8): 缺任一则自我认知断腿 ----
+      - "mcp__mempalace__mempalace_search"        # 唯一语义召回
+      - "mcp__mempalace__mempalace_get_drawer"    # 取全文(search 只回片段)
+      - "mcp__mempalace__mempalace_list_drawers"  # 结构化列举(wing/room/日期)
+      - "mcp__mempalace__mempalace_kg_query"      # 结构化事实精确查询(持仓/档案)
+      - "mcp__mempalace__mempalace_status"        # "我记得什么"的自省入口
+      - "mcp__mempalace__mempalace_list_wings"
+      - "mcp__mempalace__mempalace_list_rooms"
+      - "mcp__mempalace__mempalace_get_taxonomy"
+      # ---- 记忆宫殿 L1 固化(4): 只读不能写 = 记忆停滞 ----
+      - "mcp__mempalace__mempalace_add_drawer"
+      - "mcp__mempalace__mempalace_checkpoint"    # 整会话一次落盘
+      - "mcp__mempalace__mempalace_update_drawer" # 纠错
+      - "mcp__mempalace__mempalace_kg_add"
+      # 搜索: 只留正文抓取。内置 web_search 是统一入口(后端链第一顺位就是
+      # Searchpin), 独立的 mcp__Searchpin__web_search 属同义重复 → 见 never_include。
+      - "mcp__Searchpin__web_fetch"
       # 0.5.0 M1: 记忆按需检索(全局其他内容/归档召回)无条件注入
       - "memory_search"
       # 2026-11-01(P0 兜底): 按需访问入口 —— 选择器让某工具落选、或某 server
@@ -384,6 +421,38 @@ tools:
       # assemble(装回会话池)。此前只在无涯(monitor)可用, 三个场景窗口没有
       # 任何兜底通道(代码里无 tool_discover 机制)。
       - "mcp_browse"
+    # 显式排除(2026-11-01 P2): 匹配的工具**不进注入**, 但仍留在工具池里
+    # (_find_tool 可执行, mcp_browse exec 也可调用)。优先级高于 always_include。
+    # 动机: 中文提问命中不了英文工具描述时, 竞争席位按「描述长度」排序, 描述
+    # 最长的无用工具会霸占席位。
+    # P2-B(2026-11-01): 豁免机制 —— 提问**精确点名**某工具(别名权重 1.0)时,
+    # 即使它在下面的表里也照常注入(一轮到位, 不必退化到 mcp_browse exec)。
+    # 整族通配别名(`mcp__mempalace__*`)不参与豁免, 否则一次放行全部 13 条,
+    # never 机制当场失效。
+    never_include:
+      # 与内置 web_search 同义重复(内置后端链已首选 Searchpin), 避免双入口竞争
+      - "mcp__Searchpin__web_search"
+      # ---- mempalace L4 多智能体协作协议(9): PA 有自己的 events 表与子代理
+      # 机制, 这套 RFC 003/004 用不上。且它们是全场 schema 最贵的一批
+      # (event_list 单条 2,267 字符), 共 10,031 字符 ≈ 3,135 token ——
+      # 比 L0+L1 全部 12 个还大。需要时仍可经 mcp_browse exec 调用。
+      - "mcp__mempalace__mempalace_mesh_peers"
+      - "mcp__mempalace__mempalace_event_append"
+      - "mcp__mempalace__mempalace_event_list"
+      - "mcp__mempalace__mempalace_event_wait"
+      - "mcp__mempalace__mempalace_event_ack"
+      - "mcp__mempalace__mempalace_task_create"
+      - "mcp__mempalace__mempalace_artifact_put"
+      - "mcp__mempalace__mempalace_artifact_get"
+      - "mcp__mempalace__mempalace_patch_submit"
+      # ---- mempalace L5 规范与杂项(3) ----
+      - "mcp__mempalace__mempalace_get_aaak_spec"
+      - "mcp__mempalace__mempalace_hook_settings"
+      - "mcp__mempalace__mempalace_memories_filed_away"
+      # 注: 2026-11-01(稳定优先) 已撤回 5 个「钉子户」的排除
+      # (kg_supersede / traverse / mine / delete_by_source / diary_write)。
+      # 它们虽在零匹配轮次白占席位, 但都是**真实会用**的维护操作, 排除后
+      # 模型看不见就会静默降级找变通 —— 稳定性优先于 token。
     # 2026-11-01(缺陷A 修复): 跨语言别名表。
     # 背景: 分词只做「英文小写词 + 中文 2-gram」重叠, 而 MCP 工具描述实测
     # **全为英文**(mempalace 45 个含中文 = 0 个) → 中文提问与描述重叠恒 0,
@@ -435,12 +504,17 @@ tools:
         ["图谱统计", "多少事实", "实体统计"]
       "mcp__mempalace__mempalace_check_duplicate":
         ["是不是重复", "有没有存过", "查重"]
+      # 2026-11-01: 原为 ["删掉","删除抽屉","误存","删了这条"] —— "删掉" 过宽,
+      # 用户说「把产物删掉」会把删除抽屉工具抬进注入(误命中)。收紧为只匹配
+      # 抽屉语义的表述。全量注入下不生效, 但切回分层档位时这是数据风险。
       "mcp__mempalace__mempalace_delete_drawer":
-        ["删掉", "删除抽屉", "误存", "删了这条"]
+        ["删掉抽屉", "删除抽屉", "删了这条记忆", "误存", "这条记错了"]
       "mcp__mempalace__mempalace_delete_by_source":
         ["按来源删除", "来源删", "这个文件挖的"]
+      # 2026-11-01: 原为 ["同步","剪枝","清理无源"] —— "同步" 过宽, 用户说
+      # 「同步一下代码」「同步到远端」都会误命中。收紧为宫殿/记忆语义。
       "mcp__mempalace__mempalace_sync":
-        ["同步", "剪枝", "清理无源"]
+        ["同步宫殿", "同步记忆", "同步一下宫殿", "剪枝", "清理无源"]
       "mcp__mempalace__mempalace_mine":
         ["挖掘目录", "导入目录", "把文件夹挖进来"]
       "mcp__mempalace__mempalace_reconnect":
@@ -471,10 +545,18 @@ tools:
       # ---- 代码图谱 ----
       "mcp__codegraph__*": ["代码结构", "调用关系", "代码图谱"]
       # ---- 内置工具(部分描述为英文, 补中文可检索面) ----
+      # 实测: 14 个内置工具里 8 个是英文描述(calculator/datetime/file_read/
+      # file_write/http_request/memory_search/memory_save/read_artifact/
+      # search_knowledge)。前五个是内核(锚点, 不受影响); 下沉的
+      # read_artifact(81 字符)与 search_knowledge 若不给别名, 中文提问
+      # 与描述零重叠 → 永远排最后, 实测 read_artifact 在所有 top_n 档位都选不中。
       "memory_search": ["我的偏好", "我记得", "之前说过", "个人背景", "我的习惯"]
       "memory_save": ["记住", "记一下", "别忘了"]
       "web_search": ["搜索", "查一下", "最新消息", "新闻", "联网", "网上"]
-      "search_knowledge": ["知识库", "文档里", "资料库"]
+      "read_artifact": ["产物", "读出来", "读取产物", "刚才生成", "生成的文件",
+                        "那个文件", "artifact"]
+      "search_knowledge": ["知识库", "文档里", "资料库", "库里查", "查文档",
+                           "知识库里"]
   web_search:
     # 2026-10-27: 单后端 → 有序后端链(按序尝试, 第一个成功即返回)。
     # 动机: 旧配置 bing 单后端(bing HTML 解析已退化, 不同 query 返回逐字节

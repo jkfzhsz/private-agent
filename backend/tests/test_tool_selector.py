@@ -263,3 +263,197 @@ def test_no_session_id_keeps_instance_scope():
     b = ToolSelector(cfg)  # 新实例不带旧计数
     tools = [_tool("tool_a", "alpha"), _tool("tool_b", "b" * 300)]
     assert [t.name for t in b.select(tools, "无关键词查询")] == ["tool_b"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-01(P2 锚点分层): never_include 显式排除
+# 动机: 中文提问命中不了英文描述时, 竞争席位按「描述长度」排序, 描述最长的
+# 无用工具会霸占席位(实测 top_n=30 时 6 席有 4 席无关)。never 把纯负担工具
+# 踢出注入, 但保留在池里可供明确调用。
+# ---------------------------------------------------------------------------
+
+
+def test_never_include_excludes_from_injection():
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 3, "min_pool_size": 1,
+        "never_include": ["noisy_tool"],
+    }}})
+    tools = [_tool("noisy_tool", "z" * 500), _tool("useful", "u"), _tool("t1"),
+             _tool("t2")]
+    names = {t.name for t in sel.select(tools, "任意提问")}
+    assert "noisy_tool" not in names
+
+
+def test_never_include_wins_over_always_include():
+    """两表冲突时 never 优先 —— 显式排除强于常驻。"""
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 5, "min_pool_size": 1,
+        "always_include": ["conflict"],
+        "never_include": ["conflict"],
+    }}})
+    tools = [_tool("conflict"), _tool("t1"), _tool("t2")]
+    assert "conflict" not in {t.name for t in sel.select(tools, "q")}
+
+
+def test_never_include_supports_wildcard():
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 5, "min_pool_size": 1,
+        "never_include": ["mcp__dead__*"],
+    }}})
+    tools = [
+        _tool("mcp__dead__a", "x" * 400),
+        _tool("mcp__dead__b", "y" * 400),
+        _tool("mcp__live__c", "z"),
+        _tool("t1"),
+    ]
+    names = {t.name for t in sel.select(tools, "q")}
+    assert names == {"mcp__live__c", "t1"}
+
+
+def test_never_include_does_not_remove_from_pool():
+    """never 只影响注入, 不改工具池 —— 执行侧 _find_tool 仍能调到。"""
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 2, "min_pool_size": 1,
+        "never_include": ["hidden"],
+    }}})
+    tools = [_tool("hidden"), _tool("t1"), _tool("t2")]
+    sel.select(tools, "q")
+    assert [t.name for t in tools] == ["hidden", "t1", "t2"]  # 池未变
+
+
+def test_empty_never_include_is_noop():
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 2, "min_pool_size": 1,
+    }}})
+    tools = [_tool(f"t{i}") for i in range(6)]
+    assert len(sel.select(tools, "q")) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-01(P2-B): never_include 的「精确别名豁免」
+# 语义: never = 不主动常驻, 不是永不出现。提问明确点名时一轮到位。
+# 边界: 整族通配别名(`mcp__x__*`)不豁免 —— 否则一次放行全部 never,
+# 机制当场失效(真实配置里就有 mcp__mempalace__* / mcp__Searchpin__*)。
+# ---------------------------------------------------------------------------
+
+
+def _exempt_selector(**extra) -> ToolSelector:
+    cfg = {
+        "enabled": True, "top_n": 2, "min_pool_size": 1,
+        "never_include": ["mcp__mp__diary_write"],
+        "keyword_aliases": {"mcp__mp__diary_write": ["写日记"]},
+    }
+    cfg.update(extra)
+    return ToolSelector({"tools": {"tool_selection": cfg}})
+
+
+def test_never_include_exempted_when_alias_points_at_it():
+    """提问点名 → 豁免 never, 且靠别名分排到第 1 位。"""
+    sel = _exempt_selector()
+    tools = [_tool("mcp__mp__diary_write", "d" * 500), _tool("t1"), _tool("t2"),
+             _tool("t3")]
+    names = [t.name for t in sel.select(tools, "帮我写日记")]
+    assert names[0] == "mcp__mp__diary_write"
+
+
+def test_never_include_not_exempted_without_alias_hit():
+    """无关键词命中 → 不豁免, 仍被排除。"""
+    sel = _exempt_selector()
+    tools = [_tool("mcp__mp__diary_write", "d" * 500), _tool("t1"), _tool("t2"),
+             _tool("t3")]
+    names = {t.name for t in sel.select(tools, "随便问问")}
+    assert "mcp__mp__diary_write" not in names
+
+
+def test_never_include_not_exempted_by_wildcard_alias():
+    """整族通配别名命中 → **不**豁免(核心边界)。"""
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 3, "min_pool_size": 1,
+        "never_include": ["mcp__mp__event_list"],
+        "keyword_aliases": {"mcp__mp__*": ["事件"]},
+    }}})
+    tools = [_tool("mcp__mp__event_list", "e" * 500), _tool("t1"), _tool("t2")]
+    names = {t.name for t in sel.select(tools, "查一下事件")}
+    assert "mcp__mp__event_list" not in names
+
+
+def test_wildcard_alias_does_not_disable_never_wholesale():
+    """整族通配存在时, 全部 never 工具仍被排除 —— 防「一次放行 13 条」。"""
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 8, "min_pool_size": 1,
+        "never_include": ["mcp__mp__a", "mcp__mp__b", "mcp__mp__c"],
+        "keyword_aliases": {"mcp__mp__*": ["记忆"]},
+    }}})
+    tools = [_tool("mcp__mp__a", "a" * 500), _tool("mcp__mp__b", "b" * 400),
+             _tool("mcp__mp__c", "c" * 300), _tool("t1")]
+    names = {t.name for t in sel.select(tools, "记忆里有什么")}
+    assert names == {"t1"}
+
+
+def test_never_include_exempt_still_works_with_wildcard_present():
+    """精确别名与整族通配共存时: 精确豁免生效, 通配不豁免。"""
+    sel = ToolSelector({"tools": {"tool_selection": {
+        "enabled": True, "top_n": 5, "min_pool_size": 1,
+        "never_include": ["mcp__mp__diary_write", "mcp__mp__event_list"],
+        "keyword_aliases": {
+            "mcp__mp__*": ["记忆"],
+            "mcp__mp__diary_write": ["写日记"],
+        },
+    }}})
+    tools = [_tool("mcp__mp__diary_write", "d" * 500),
+             _tool("mcp__mp__event_list", "e" * 500), _tool("t1")]
+    names = {t.name for t in sel.select(tools, "记忆里写日记")}
+    assert names == {"mcp__mp__diary_write", "t1"}
+
+
+# ── 真实配置守卫(2026-12-01) ─────────────────────────────────────────────
+
+def test_real_config_anchor_count_below_top_n():
+    """真实配置守卫: always_include 条数必须 < top_n。
+
+    `select()` 的注入数 = len(anchors) + max(1, top_n - len(anchors))。
+    当锚点数 ≥ top_n 时兜底项变成 1, top_n 沦为死配置 —— 历史上曾出现
+    「配置写 15、实际注入 58」, 名义值与行为长期脱节, 排查时按配置推演
+    会得出完全错误的结论。
+
+    本测试读**真实 config.yaml** 而非构造参数: 目的是让「调了 top_n 却忘改
+    always_include」这类漂移在测试阶段就红, 而不是等线上注入数对不上才发现。
+    """
+    from pathlib import Path
+
+    import yaml
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    sel = cfg["tools"]["tool_selection"]
+    top_n = int(sel["top_n"])
+    anchors = sel.get("always_include") or []
+    assert len(anchors) < top_n, (
+        f"always_include 有 {len(anchors)} 条 ≥ top_n={top_n}: "
+        "select() 的 max(1, top_n-锚点数) 会兜底为 1, top_n 成为死配置"
+    )
+
+
+def test_real_config_never_excludes_at_most_pool_minus_min():
+    """真实配置守卫: never_include 不得把可注入工具压到 min_pool_size 以下。
+
+    全量注入模式下 top_n=200 远大于池, never_include 是唯一的剔除手段。
+    若剔除过度, 池会萎缩到 min_pool_size 触发"全量注入"兜底 —— 此时
+    never 被整体绕过, 剔除意图静默失效。本测试锁住两者的数量关系。
+    """
+    from pathlib import Path
+
+    import yaml
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    sel = cfg["tools"]["tool_selection"]
+    never = sel.get("never_include") or []
+    min_pool = int(sel.get("min_pool_size", 8))
+    # 实测池大小 58(2026-12-01 verify_full_injection.py); 留 10 个余量给
+    # 将来 MCP 工具增减, 只防"剔除到逼近 min_pool_size"的极端。
+    assert len(never) < 58 - min_pool, (
+        f"never_include 有 {len(never)} 条, 已逼近池大小-{min_pool}; "
+        "剔除过多会让池缩到 min_pool_size 以下, 触发全量注入兜底, "
+        "never 意图静默失效"
+    )
