@@ -256,6 +256,34 @@ async def test_summary_token_label_is_cumulative(conn):
     assert "tokens≈" not in summary
 
 
+async def test_apply_optim_returns_receipt(conn, monkeypatch):
+    """apply_optim 执行后必须回传执行回执(4 项硬指标)。
+
+    2026-12-01(蒋先生要求): 此前批准后条目从审批面板消失, 用户既看不到
+    改了哪些文件, 也看不到有没有验证, 却在此时被询问"是否 commit" ——
+    审批没有判断依据。回执必须同时进 ToolResult(模型可见) 与 optim_log.result
+    (前端 8s 轮询展示), 且两者是同一份文本。
+    """
+    from private_agent.tools.builtins.monitor_tools import _apply_optim_handler
+
+    oid = await conn.fetchval(
+        "INSERT INTO optim_log (proposal, category, status) "
+        "VALUES ('t', 'context', 'approved') RETURNING id"
+    )
+    tr = await _apply_optim_handler({"optim_id": oid})
+    assert not tr.error, tr.error
+    output = tr.output or ""
+    assert "【执行回执】" in output
+    for key in ("本次变更", "行数:", "测试结果:", "提交状态:"):
+        assert key in output, f"回执缺 {key}: {output}"
+
+    stored = await conn.fetchval(
+        "SELECT result FROM optim_log WHERE id = $1", oid
+    )
+    assert "【执行回执】" in (stored or ""), "回执必须落库供前端轮询展示"
+    assert stored == output, "DB 与 ToolResult 必须是同一份文本(否则审计漂移)"
+
+
 # ── 监控工具 ─────────────────────────────────────────────────────────────
 
 

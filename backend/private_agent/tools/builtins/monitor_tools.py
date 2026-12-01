@@ -9,10 +9,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import re
+import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from private_agent.tools.defs import ToolDef, ToolResult
@@ -22,6 +26,9 @@ logger = logging.getLogger(__name__)
 # apply_optim 允许的低风险优化动作白名单(安全边界, 见设计文档 §4.4):
 # V1 仅允许"上下文压缩参数调整"类可回滚配置修改; 文件操作/高危配置禁止
 LOW_RISK_ACTIONS = {"context.compression", "context.memory"}
+
+# 执行回执: 最多列出的改动文件数(超出只报计数, 防回执刷屏)
+_RECEIPT_FILE_LIMIT = 12
 
 
 def _collector() -> Any:
@@ -53,6 +60,155 @@ def _collector() -> Any:
             os.getpid(),
         )
     return collector
+
+
+# ── 执行回执(2026-12-01, 蒋先生要求) ────────────────────────────────────
+# 背景: apply_optim 执行后, 用户既看不到改了哪些文件, 也看不到有没有验证,
+# 却在此时被询问"是否 commit" —— 审批没有判断依据。且前端只渲染 pending
+# 项, 批准后条目从面板消失, 结果无处可见。故执行完必须产出结构化回执:
+#   {改动文件, 行数, 测试结果, 是否 commit}
+# 数据一律**实测**(git 前后对比 + plan 输出解析), 不采信 plan 里的自述。
+
+
+def _repo_root() -> Path | None:
+    """定位 git 工作区根(自本文件向上找 .git); 找不到返回 None。"""
+    try:
+        for parent in Path(__file__).resolve().parents:
+            if (parent / ".git").exists():
+                return parent
+    except OSError:
+        return None
+    return None
+
+
+async def _git_snapshot() -> dict[str, Any]:
+    """采集执行前的 git 基线(HEAD / 脏文件 / 未提交变更行数)。
+
+    用 to_thread 跑 subprocess: 既避免 asyncio 子进程在 Windows 事件循环
+    上的兼容差异, 也不阻塞主循环。任何失败都降级为空 dict —— 回执不能
+    因为 git 不可用而中断执行。
+
+    Returns:
+        {repo, head, dirty:set[str], shortstat:str} 或 {}
+    """
+    repo = _repo_root()
+    if repo is None:
+        return {}
+
+    def _run() -> dict[str, Any]:
+        def _git(*args: str) -> str:
+            try:
+                r = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+                return r.stdout if r.returncode == 0 else ""
+            except Exception:  # noqa: BLE001 - git 缺失/超时一律降级
+                return ""
+
+        head = _git("rev-parse", "HEAD").strip()
+        status = _git("status", "--porcelain")
+        # diff HEAD: 同时包含已暂存与未暂存, 即"相对最近提交的全部变动"
+        shortstat = _git("diff", "HEAD", "--shortstat").strip()
+        return {
+            "repo": str(repo),
+            "head": head,
+            "dirty": {
+                ln[3:].strip() for ln in status.splitlines() if len(ln) > 3
+            },
+            "shortstat": shortstat,
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+def _parse_test_result(results: list[str]) -> str:
+    """从 plan 执行输出里提取测试结论(取最后一次出现的 pytest 汇总行)。
+
+    Returns:
+        "15 passed" / "2 failed, 13 passed" / "未执行测试(plan 无测试步骤)"
+    """
+    for line in reversed("\n".join(results).splitlines()):
+        if not any(k in line for k in (" passed", " failed", " error")):
+            continue
+        m = re.search(
+            r"\d+ (?:passed|failed|error)[^\n]*", line
+        )
+        if m:
+            return m.group(0).strip().rstrip("=").strip()
+    return "未执行测试(plan 无测试步骤)"
+
+
+def _format_receipt(
+    optim_id: int,
+    category: str,
+    pre: dict[str, Any],
+    post: dict[str, Any],
+    results: list[str],
+    executed: int,
+    skipped: list[str],
+) -> str:
+    """生成执行回执文本(面向用户与模型, 4 项硬指标)。
+
+    格式固定为 4 行硬指标 + 明细, 便于前端逐项渲染与模型可靠引用。
+    """
+    lines: list[str] = [
+        f"【执行回执】#{optim_id} [{category}] 执行 {executed} 步"
+        + (f", 跳过 {len(skipped)} 步" if skipped else "")
+    ]
+
+    # ── 1) 改动文件 ────────────────────────────────────────────────────
+    if not pre or not post:
+        lines.append("改动文件: (非 git 工作区, 无法统计)")
+    else:
+        pre_dirty = pre.get("dirty") or set()
+        post_dirty = post.get("dirty") or set()
+        touched = sorted(post_dirty - pre_dirty)
+        head_changed = bool(post.get("head")) and post.get("head") != pre.get("head")
+        if touched:
+            shown = touched[:_RECEIPT_FILE_LIMIT]
+            more = len(touched) - len(shown)
+            files = "、".join(shown) + (f" 等 {len(touched)} 个" if more > 0 else "")
+            lines.append(f"本次新增变更({len(touched)}): {files}")
+        elif head_changed:
+            lines.append("本次变更: 已随提交入库(工作区无残留)")
+        else:
+            lines.append("本次变更: 无(工作区未产生新变动)")
+
+        # ── 2) 行数 ────────────────────────────────────────────────────
+        # 口径说明: git 无法把行数精确归因到"本次执行", 这里报相对 HEAD 的
+        # 全部未提交变更。执行前工作区已有脏文件时必须标注, 否则用户会把
+        # 历史未提交量误读成本次改动量(今天 #11 就撞上 11-01 的 538 行存量)。
+        shortstat = (post.get("shortstat") or "").strip()
+        if shortstat:
+            scope = "(含执行前已有未提交变更)" if pre_dirty else ""
+            lines.append(f"行数: {shortstat}{scope}")
+        else:
+            lines.append("行数: 无未提交变更")
+
+        # ── 4) 是否 commit ─────────────────────────────────────────────
+        if head_changed:
+            lines.append(
+                f"提交状态: 已提交 {pre.get('head', '')[:7]} → "
+                f"{post.get('head', '')[:7]}"
+            )
+        else:
+            # 不用 markdown 强调符: 回执同时给用户(纯文本渲染)和模型看,
+            # 星号在用户侧只是噪音。
+            lines.append(
+                f"提交状态: 未提交(HEAD 未变 {post.get('head', '')[:7]})"
+                " — 需你批准后再提交"
+            )
+
+    # ── 3) 测试结果 ────────────────────────────────────────────────────
+    lines.append(f"测试结果: {_parse_test_result(results)}")
+
+    lines.append(f"回执时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    return "\n".join(lines)
 
 
 async def _system_metrics_query_handler(
@@ -234,6 +390,11 @@ async def _apply_optim_handler(
             plan = []
         category = row["category"] or ""
 
+        # 2026-12-01(蒋先生要求): 执行前采集 git 基线 —— 执行后与之对比,
+        # 得出「改动文件 / 行数 / 是否 commit」。数据必须实测, 不采信 plan
+        # 里的自述(自述可能漏、可能错)。
+        pre_snap = await _git_snapshot()
+
         # ── 真执行: 按 plan 逐步执行白名单动作 ──────────────────────────
         if plan:
             from private_agent.tools.builtins.code_execution import (
@@ -290,6 +451,18 @@ async def _apply_optim_handler(
             )
             if skipped:
                 result += "\n跳过明细: " + "; ".join(skipped[:5])
+            # 2026-12-01: 追加执行回执。必须在写库之前拼好, 保证 DB 里的
+            # result 与返回给模型的 ToolResult 是同一份文本(两处各写一套
+            # 必然漂移, 而"数据库说的"与"模型看到的"不一致正是审计噩梦)。
+            result += "\n\n" + _format_receipt(
+                int(row["id"]),
+                category,
+                pre_snap,
+                await _git_snapshot(),
+                results,
+                executed,
+                skipped,
+            )
             # 2026-09-11(session-78067 反馈#1): 零执行不得标记 applied ——
             # 原实现 plan 步骤全非法(非 dict)时 executed=0 仍 UPDATE applied,
             # 用户侧看到"已执行"但实际什么都没做(确认 1 次 + 1 分钟白等)。
@@ -332,6 +505,9 @@ async def _apply_optim_handler(
             f"已执行优化 #{row['id']} [{category}]: "
             f"{row['proposal'][:80]}...\n"
             f"(无 plan, 仅记录执行摘要)"
+        )
+        result += "\n\n" + _format_receipt(
+            int(row["id"]), category, pre_snap, await _git_snapshot(), [], 0, []
         )
         await conn.execute(
             "UPDATE optim_log SET status='applied', result=$2, reviewed_at=now() "

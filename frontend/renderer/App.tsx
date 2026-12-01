@@ -1697,8 +1697,21 @@ export default function App(): JSX.Element {
   // 2026-08-17(蒋先生反馈): 审批面板移到输入框上方并默认折叠 —— 无待审批
   // 时仅一行横幅; 有待审批时自动展开(审批后收起)
   const [optimOpen, setOptimOpen] = useState(false);
+  // 2026-12-01(蒋先生反馈): 审批面板此前**只渲染 pending 项**, 批准后条目
+  // 直接从面板消失 —— 用户既看不到改了哪些文件, 也看不到有没有跑测试,
+  // 却偏偏在这时被询问"是否 commit", 审批没有判断依据。改为额外常驻展示
+  // 最近已执行项, 并可展开 apply_optim 回传的执行回执
+  // ({改动文件, 行数, 测试结果, 是否 commit})。
+  const [optimReceipt, setOptimReceipt] = useState<number | null>(null);
   const optimPending = useMemo(
     () => optimItems.filter((i) => i.status === "pending").length,
+    [optimItems]
+  );
+  const optimDone = useMemo(
+    () =>
+      optimItems
+        .filter((i) => i.status === "applied" || i.status === "approved")
+        .slice(0, 3),
     [optimItems]
   );
   // 有待审批出现时自动展开(用户无需手动点开; 审批后回落为折叠横幅)
@@ -3723,6 +3736,116 @@ export default function App(): JSX.Element {
                         </div>
                       </div>
                     ))
+                )}
+                {/* 最近执行 + 执行回执(2026-12-01): 批准后条目不再消失,
+                    常驻最近 3 条, 摘要行直接暴露"提交状态" —— 这是批准
+                    commit 与否的唯一判断依据。 */}
+                {optimDone.length > 0 && (
+                  <>
+                    <div
+                      style={{
+                        margin: "10px 0 6px",
+                        fontSize: 11,
+                        color: "var(--text-tertiary)",
+                        letterSpacing: "0.04em",
+                      }}
+                    >
+                      最近执行
+                    </div>
+                    {optimDone.map((item) => {
+                      const commitLine =
+                        item.result
+                          ?.split("\n")
+                          .find((l) => l.startsWith("提交状态")) ?? "";
+                      return (
+                        <div
+                          key={`done-${item.id}`}
+                          style={{
+                            padding: "6px 10px",
+                            marginBottom: 6,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-color)",
+                            background: "var(--panel-bg)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div className="flex-center gap-8">
+                            <span style={{ fontWeight: 600 }}>#{item.id}</span>
+                            <span
+                              style={{
+                                fontSize: 10,
+                                padding: "1px 6px",
+                                borderRadius: 6,
+                                background:
+                                  item.status === "applied"
+                                    ? "rgba(52,199,89,0.14)"
+                                    : "rgba(139,92,246,0.12)",
+                                color:
+                                  item.status === "applied"
+                                    ? "#2a9d4a"
+                                    : "var(--accent-soft-text)",
+                              }}
+                            >
+                              {item.status === "applied" ? "已执行" : "待执行"}
+                            </span>
+                            <span
+                              style={{
+                                flex: 1,
+                                color: "var(--text-tertiary)",
+                                fontSize: 11,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={commitLine}
+                            >
+                              {commitLine}
+                            </span>
+                            {item.result && (
+                              <button
+                                onClick={() =>
+                                  setOptimReceipt(
+                                    optimReceipt === item.id ? null : item.id
+                                  )
+                                }
+                                style={{
+                                  fontSize: 11,
+                                  padding: "2px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid var(--border-color)",
+                                  background: "transparent",
+                                  color: "var(--text-secondary)",
+                                  cursor: "pointer",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {optimReceipt === item.id ? "收起" : "回执"}
+                              </button>
+                            )}
+                          </div>
+                          {optimReceipt === item.id && item.result && (
+                            <pre
+                              style={{
+                                margin: "6px 0 0",
+                                padding: 8,
+                                borderRadius: 6,
+                                background: "rgba(127,127,127,0.06)",
+                                fontSize: 11,
+                                lineHeight: 1.55,
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-all",
+                                color: "var(--text-secondary)",
+                                maxHeight: 180,
+                                overflowY: "auto",
+                              }}
+                            >
+                              {item.result}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </>
                 )}
               </div>
             )}
