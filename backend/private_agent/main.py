@@ -2500,6 +2500,12 @@ async def _on_startup() -> None:
             )
         )
         collector = MetricsCollector(db=db, interval_sec=interval)
+        # 2026-12-01: 双通道注入。app.state 是旧路径(WS 端点 + monitor 提示词
+        # 摘要读取), 保留不动; 模块级单例供工具 handler / ReactLoop 取用,
+        # 不依赖 app 对象身份。
+        from private_agent.core.metrics_collector import set_collector
+
+        set_collector(collector)
         app.state.metrics_collector = collector
 
         async def _collect_metrics_job() -> None:

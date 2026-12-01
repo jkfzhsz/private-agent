@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -27,8 +28,6 @@ DEFAULT_INTERVAL_SEC = 60.0
 METRICS_RETENTION_HOURS = 72
 # 每轮采集批量写入上限(防慢连接拖垮采集)
 BATCH_INSERT_LIMIT = 200
-# 采集单实例锁 key(advisory lock 固定值, 全库唯一即可)
-_ADVISORY_LOCK_KEY = 0x50415F4D  # "PA_M"
 
 # ── 模块级单例(2026-12-01) ────────────────────────────────────────────────
 # 原通道是 app.state.metrics_collector。实测该通道是有效的(ws_conns 恒为 1
@@ -72,35 +71,16 @@ class MetricsCollector:
         self._last_run: datetime | None = None
 
     async def collect_once(self, conn: asyncpg.Connection) -> dict[str, float]:
-        """采集一次并落库(单实例守卫), 返回本次指标 dict。
+        """采集一次并落库, 返回本次指标 dict(供测试断言/即时 system_status)。
 
-        2026-12-01: 观测到同一分钟出现 32 行(其余 16 行)的并发写窗口 —— 多个
-        进程/lifespan 重入都会跑调度任务, 同 (ts,name) 被重复写入。用 PG advisory
-        lock 保证任一时点只有一个实例写库; 拿不到锁直接跳过本轮(下周期再采),
-        不排队不阻塞。锁不可用时降级放行, 不因监控自身故障影响主流程。
+        2026-12-01: 曾加 PG advisory lock 防"双实例并发写", 已撤回 ——
+        (1) 复核 DB 近 3 小时无任何 32 行批次(除启动初期无会话活动时的 8 行,
+            其余严格 16 行 = 8 system + 8×1 会话), "32 行"读自跨分钟累加;
+        (2) 进程树已确认为 electron → venv launcher → base interpreter 的
+            单实例结构, 只有一个真后端持 8765。
+        不加锁的另一个理由: 若将来真出现双实例, 锁会让其中一方**静默丢弃**
+        整轮样本 —— 比双写(行数异常至少可见)更难诊断, 与"不做静默降级"相悖。
         """
-        try:
-            got = await conn.fetchval(
-                "SELECT pg_try_advisory_lock($1)", _ADVISORY_LOCK_KEY
-            )
-        except Exception as e:  # noqa: BLE001 - 锁机制不可用则降级放行
-            logger.debug("metrics: advisory lock 不可用, 降级放行: %s", e)
-            got = True
-        if not got:
-            logger.debug("metrics: 另一实例正在采集, 跳过本轮")
-            return {}
-        try:
-            return await self._collect_once_impl(conn)
-        finally:
-            try:
-                await conn.execute(
-                    "SELECT pg_advisory_unlock($1)", _ADVISORY_LOCK_KEY
-                )
-            except Exception:  # noqa: BLE001 - 连接已断则由 PG 自动回收
-                pass
-
-    async def _collect_once_impl(self, conn: asyncpg.Connection) -> dict[str, float]:
-        """采集一次并落库, 返回本次指标 dict(供测试断言/即时 system_status)。"""
         now = datetime.now(timezone.utc)
         rows: list[tuple[str, str, float, dict]] = []
 
@@ -111,8 +91,13 @@ class MetricsCollector:
             vm = psutil.virtual_memory()
             # 2026-12-01: 0.2s 窗口只取瞬时切片 —— 无涯自身跑一次诊断(sandbox-center
             # 57% + python 25%)即可把读数顶到 100% 并落库, 而 8 核空闲实为 712%。
-            # 采集周期 60s, 改用 1s 区间均值, 多花的 0.8s 可忽略。
-            rows.append(("system", "cpu_percent", psutil.cpu_percent(interval=1.0), {}))
+            # 改用 1s 区间均值平滑单次尖峰。
+            # 必须走 to_thread: psutil.cpu_percent(interval=N) 是**阻塞式采样**
+            # (睡 N 秒再返回), 直接在 async 函数里调用会把整个事件循环挂起
+            # 1 秒, 每 60s 一次 —— WS 流式对话与心跳会明显顿挫。这里省下的不是
+            # CPU, 是事件循环的可用性。
+            cpu = await asyncio.to_thread(psutil.cpu_percent, 1.0)
+            rows.append(("system", "cpu_percent", cpu, {}))
             rows.append(("system", "ram_used_mb", round(vm.used / 1024 / 1024, 1), {}))
             rows.append(("system", "ram_percent", vm.percent, {}))
             rows.append(("system", "process_count", float(len(psutil.pids())), {}))
@@ -394,7 +379,10 @@ class MetricsCollector:
             elif name == "tool_failures":
                 parts.append(f"工具失败 {value:.0f} 次")
             elif name == "total_tokens":
-                parts.append(f"近30min tokens≈{value:.0f}")
+                # 2026-12-01: 原标签 "近30min tokens≈N" 会被读成"上下文有多大",
+                # 实为该会话 30 分钟内**所有轮次的累计消耗**(含历史轮次),
+                # 二者可差一个数量级。无涯曾据此误报"单轮 12.87 万 token"。
+                parts.append(f"近30min 累计消耗 {value:.0f} tokens")
         if not parts:
             return ""
         return "[System Metrics] 最近" + (f"{since_hours:g}小时" if since_hours >= 1 else f"{since_hours*60:.0f}分钟") + ": " + " · ".join(parts)

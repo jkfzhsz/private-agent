@@ -234,6 +234,28 @@ async def test_latest_summary_takes_newest_value(conn):
     assert "cpu 99%" not in summary
 
 
+async def test_summary_token_label_is_cumulative(conn):
+    """摘要里的 token 数必须标明"累计消耗", 不能被读成上下文大小。
+
+    2026-12-01: 原标签 "近30min tokens≈N" 中 N 是**该会话 30 分钟内所有轮次
+    的累计消耗**(含历史轮次), 与"上下文有多大"可差一个数量级。无涯曾据此
+    误报"单轮 12.87 万 token"。本测试锁住措辞, 防止后续被改回模糊表述。
+    """
+    sid = await conn.fetchval(
+        "INSERT INTO sessions (title, model_id) VALUES ('t', 'mock') RETURNING id"
+    )
+    await conn.execute(
+        "INSERT INTO react_events (session_id, turn, event_type, payload, created_at) "
+        "VALUES ($1, 1, 'token_usage', $2, now())",
+        sid, '{"input_tokens": 100, "total_tokens": 1234}',
+    )
+    collector = MetricsCollector(db=None)
+    await collector.collect_once(conn)
+    summary = await collector.latest_summary(conn, since_hours=1)
+    assert "累计消耗" in summary
+    assert "tokens≈" not in summary
+
+
 # ── 监控工具 ─────────────────────────────────────────────────────────────
 
 

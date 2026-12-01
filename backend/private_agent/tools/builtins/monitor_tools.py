@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,13 +25,34 @@ LOW_RISK_ACTIONS = {"context.compression", "context.memory"}
 
 
 def _collector() -> Any:
-    """延迟获取采集器单例(避免 import 循环; main.py 启动时注入)。"""
-    from private_agent.core.metrics_collector import MetricsCollector  # noqa: F401
+    """延迟获取采集器单例(避免 import 循环; main.py 启动时注入)。
 
-    # main.py 通过 app.state.metrics_collector 注入实例
-    from private_agent.main import app
+    2026-12-01: 改双通道 —— 优先模块级单例, 回退 app.state。
+    原实现只走 `from private_agent.main import app`, 隐含依赖"工具 handler
+    必在主进程"。实测生产可用(ws_conns 恒为 1 证明注入生效), 但子代理 /
+    子进程场景会拿到未跑 lifespan 的空 app, 那时错误信息与"根本没注入"
+    完全一样, 无法区分。
+    """
+    from private_agent.core.metrics_collector import get_collector
 
-    return getattr(app.state, "metrics_collector", None)
+    collector = get_collector()
+    if collector is not None:
+        return collector
+    try:
+        from private_agent.main import app
+
+        collector = getattr(app.state, "metrics_collector", None)
+    except Exception:  # noqa: BLE001 - import 失败按未初始化处理
+        collector = None
+    if collector is None:
+        # 2026-12-01: 原实现静默返回 None, 工具只回一句"not initialized",
+        # 无 pid、无调用通道信息 —— 自检时据此误判"监控工具全部失效"。
+        logger.warning(
+            "metrics collector unavailable (pid=%s): "
+            "模块级单例与 app.state 均为空",
+            os.getpid(),
+        )
+    return collector
 
 
 async def _system_metrics_query_handler(
