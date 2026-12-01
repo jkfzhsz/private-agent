@@ -185,7 +185,7 @@ def _format_receipt(
         # 历史未提交量误读成本次改动量(今天 #11 就撞上 11-01 的 538 行存量)。
         shortstat = (post.get("shortstat") or "").strip()
         if shortstat:
-            scope = "(含执行前已有未提交变更)" if pre_dirty else ""
+            scope = " (含执行前已有未提交变更)" if pre_dirty else ""
             lines.append(f"行数: {shortstat}{scope}")
         else:
             lines.append("行数: 无未提交变更")
