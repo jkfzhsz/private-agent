@@ -2711,6 +2711,46 @@ async def _on_shutdown() -> None:
     )
 
 
+def _git_revision() -> tuple[str, int] | None:
+    """读取当前代码版本: (short HEAD, 未提交文件数)。
+
+    2026-12-03: 后端 `uvicorn.run(app)` 是 reload=False, 修改源文件**不会**
+    影响已在运行的进程。判断"某个 commit 是否生效"原本只能手工比对进程
+    启动时间与提交时间 —— 当天就因为差 6 分钟误判过一次。启动日志带上
+    版本号后, 一眼对得上。
+
+    打包版(PyInstaller)没有 .git 或没有 git 命令 → 返回 None, 日志记
+    unknown, 不影响启动。
+    """
+    import subprocess
+    from pathlib import Path
+
+    try:
+        root = Path(__file__).resolve().parent
+        while root != root.parent and not (root / ".git").exists():
+            root = root.parent
+        if not (root / ".git").exists():
+            return None
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if head.returncode != 0 or not head.stdout.strip():
+            return None
+        status = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5,
+        )
+        dirty = (
+            len([ln for ln in status.stdout.splitlines() if ln.strip()])
+            if status.returncode == 0
+            else 0
+        )
+        return head.stdout.strip(), dirty
+    except Exception:  # noqa: BLE001 - 版本信息取不到不能影响启动
+        return None
+
+
 def run_sidecar() -> None:
     """启动 Sidecar:从 config.yaml 读取端口,uvicorn 监听(蓝图 §2.2 + §9.13)."""
     import uvicorn
@@ -2748,7 +2788,17 @@ def run_sidecar() -> None:
     # 2026-09-11(session-85 断连诊断): 记录启动时刻, 供 shutdown 日志报告 uptime
     global _STARTED_MONO
     _STARTED_MONO = time.monotonic()
-    _logger.info(f"Sidecar started: host={host} http_port={http_port}")
+    # 2026-12-03: 启动日志带上代码版本 —— 后端没有热重载(uvicorn reload=False),
+    # 改文件不影响运行中的进程, 判断"某个 commit 是否已生效"原本只能手工比对
+    # 进程启动时间与提交时间, 极易出错(当天就误判过一次)。
+    _rev = _git_revision()
+    _logger.info(
+        "Sidecar started: host=%s http_port=%s git=%s dirty=%s",
+        host,
+        http_port,
+        _rev[0] if _rev else "unknown",
+        _rev[1] if _rev else "unknown",
+    )
     uvicorn.run(app, host=host, port=http_port)
 
 
