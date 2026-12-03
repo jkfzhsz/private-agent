@@ -2008,9 +2008,18 @@ async def get_metrics_summary(since_hours: float = 1.0):
         503: {"error": "metrics_summary_failed"}
     """
     try:
-        from private_agent.main import app as _main_app
+        # 2026-12-03: 原实现 `from private_agent.main import app as _main_app`
+        # 在 `python -m private_agent.main` 启动下拿到的是**第二个空白 app**
+        # (模块被重复执行, 见 main.get_app 文档), 其 state 恒空 —— 本端点因此
+        # 永远返回"(指标采集器未启动)", 而采集任务其实跑得好好的。
+        # 改为模块级单例优先, 回退到正在运行的 app。
+        from private_agent.core.metrics_collector import get_collector
 
-        collector = getattr(_main_app.state, "metrics_collector", None)
+        collector = get_collector()
+        if collector is None:
+            from private_agent.main import get_app
+
+            collector = getattr(get_app().state, "metrics_collector", None)
         if collector is None:
             return {"summary": "(指标采集器未启动)", "sample_ts": None}
         conn = await db.connect()

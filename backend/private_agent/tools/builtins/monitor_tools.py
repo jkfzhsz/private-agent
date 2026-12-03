@@ -35,10 +35,14 @@ def _collector() -> Any:
     """延迟获取采集器单例(避免 import 循环; main.py 启动时注入)。
 
     2026-12-01: 改双通道 —— 优先模块级单例, 回退 app.state。
-    原实现只走 `from private_agent.main import app`, 隐含依赖"工具 handler
-    必在主进程"。实测生产可用(ws_conns 恒为 1 证明注入生效), 但子代理 /
-    子进程场景会拿到未跑 lifespan 的空 app, 那时错误信息与"根本没注入"
-    完全一样, 无法区分。
+
+    2026-12-03 补正根因: 原实现 `from private_agent.main import app` 在
+    `python -m private_agent.main` 启动下拿到的是**第二个空白 app** ——
+    `-m` 让模块以 `__main__` 身份执行, sys.modules 里没有 `private_agent.main`,
+    于是这行 import 会重新执行整个 main.py, 造出一个没跑 lifespan 的空 app,
+    state 里什么都没有。所以 12-01 的"工具失效"报告其实是**真的**; 当时
+    以 ws_conns=1 反驳是错的 —— ws_conns 走的是 `__main__` 内直接引用的
+    app, 与跨模块 import 拿到的不是同一个。最小复现见 backend/logs/mtest/。
     """
     from private_agent.core.metrics_collector import get_collector
 
@@ -46,14 +50,15 @@ def _collector() -> Any:
     if collector is not None:
         return collector
     try:
-        from private_agent.main import app
+        # 回退必须用 get_app(): 它认得 `__main__` 身份, 返回真正在跑的那个
+        from private_agent.main import get_app
 
-        collector = getattr(app.state, "metrics_collector", None)
+        collector = getattr(get_app().state, "metrics_collector", None)
     except Exception:  # noqa: BLE001 - import 失败按未初始化处理
         collector = None
     if collector is None:
-        # 2026-12-01: 原实现静默返回 None, 工具只回一句"not initialized",
-        # 无 pid、无调用通道信息 —— 自检时据此误判"监控工具全部失效"。
+        # 原实现静默返回 None, 工具只回一句"not initialized", 无 pid、无
+        # 通道信息 —— 自检时无法区分"注入失败"与"根本没注入"。
         logger.warning(
             "metrics collector unavailable (pid=%s): "
             "模块级单例与 app.state 均为空",

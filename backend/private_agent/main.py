@@ -30,6 +30,48 @@ from private_agent.storage import db, ws_offset
 
 app = FastAPI(title="Private Agent Sidecar", version="0.1.0")
 
+# ── `-m` 启动的模块身份归一(2026-12-03) ──────────────────────────────────
+# `python -m private_agent.main` 会让本模块以 `__main__` 身份执行, 而
+# sys.modules 里**没有** `private_agent.main` 条目。于是任何
+# `from private_agent.main import app` 都会**重新执行整个文件**, 造出一个
+# 没跑 lifespan 的空白 app —— 跨模块读 `app.state` 静默拿到 None。
+# 这里把本模块登记到 `private_agent.main` 名下, 使两种启动方式的后续
+# import 都命中同一个模块对象, 从根上消除双份。
+if __name__ == "__main__":
+    import sys as _sys
+
+    _sys.modules.setdefault("private_agent.main", _sys.modules[__name__])
+
+
+def get_app() -> FastAPI:
+    """取**正在运行**的 app 实例 —— 跨模块访问 `app.state` 时必须走这里。
+
+    坑(2026-12-03 实测证实): PA 以 `python -m private_agent.main` 启动,
+    此时本模块以 `__main__` 身份执行, `sys.modules` 里**没有**
+    `private_agent.main` 条目。之后任何 `from private_agent.main import app`
+    都会**重新执行本文件**, 产生一个**第二个 app**: 它是空白的 —— 没跑
+    lifespan, `state` 里什么都没有。
+
+    症状极隐蔽: `/ws`、prompt 注入等在 `__main__` 内直接引用 `app` 的代码
+    工作正常; 而跨模块 import 的代码读到 `None` 后静默降级, 不报错。
+    2026-12-01 的 `/admin/metrics/summary` 返回"(指标采集器未启动)"、
+    监控工具报 "metrics collector not initialized" 均为此因。
+
+    上面的 `sys.modules` 登记已从根上消除双份; 本函数是第二道防线 ——
+    兼容"模块被显式 reload"或插件式加载等边界。
+
+    最小复现见 `backend/logs/mtest/`(gitignore)。
+    """
+    import sys
+
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and getattr(main_mod, "__file__", None) == __file__:
+        running = getattr(main_mod, "app", None)
+        if running is not None:
+            return running
+    # 非 -m 启动(测试/被 import)时, 本模块的 app 就是运行实例
+    return app
+
 # ── 阶段二批次 1: CORS 白名单收窄(审查 A.3.10/B.2.1) ──────────────────────────
 # 原 allow_origins=["*"] 全开 → 白名单(config security.cors.allow_origins 可覆盖)
 _DEFAULT_CORS_ORIGINS = [
