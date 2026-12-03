@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 # V1 仅允许"上下文压缩参数调整"类可回滚配置修改; 文件操作/高危配置禁止
 LOW_RISK_ACTIONS = {"context.compression", "context.memory"}
 
+# optim_plan 的 plan 步骤允许的工具(与 apply_optim 执行白名单同一份)
+_ALLOWED_PLAN_TOOLS = {"code_execution", "file_write", "file_read"}
+
 # 执行回执: 最多列出的改动文件数(超出只报计数, 防回执刷屏)
 _RECEIPT_FILE_LIMIT = 12
 
@@ -216,6 +219,49 @@ def _format_receipt(
     return "\n".join(lines)
 
 
+def _normalize_plan(plan: Any) -> tuple[list[dict], list[str]]:
+    """校验并规范化 optim_plan 的 plan 结构。
+
+    2026-12-03 根因: #11 的每步写成 `{"action": "code_execution", "step": 1}`
+    而 `apply_optim` 读的是 `step["tool"]`, 键名不一致 → `get("tool", "")`
+    全部返回空串 → 5 步全判"不在白名单" → 零执行。错误只回给模型, 用户
+    批准后看到的是"没有任何结果", 完全无从判断。
+
+    这里同时做三件事: 兼容 `action` 键(历史数据)、校验工具名、补齐 args。
+
+    Returns:
+        (规范化后的步骤列表, 错误信息列表)。错误非空时调用方应拒绝提交。
+    """
+    if plan is None:
+        return [], []
+    if not isinstance(plan, list):
+        return [], [f"plan 必须是数组, 实际是 {type(plan).__name__}"]
+    out: list[dict] = []
+    errors: list[str] = []
+    for idx, step in enumerate(plan, 1):
+        if not isinstance(step, dict):
+            errors.append(f"step{idx}: 不是对象(实际 {type(step).__name__})")
+            continue
+        tool_name = str(step.get("tool") or step.get("action") or "").strip()
+        if not tool_name:
+            errors.append(
+                f"step{idx}: 缺 tool 字段(可用键: tool / action)"
+            )
+            continue
+        if tool_name not in _ALLOWED_PLAN_TOOLS:
+            errors.append(
+                f"step{idx}[{tool_name}]: 不在白名单 "
+                f"{sorted(_ALLOWED_PLAN_TOOLS)}"
+            )
+            continue
+        raw_args = step.get("args")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            errors.append(f"step{idx}[{tool_name}]: args 必须是对象")
+            continue
+        out.append({"tool": tool_name, "args": dict(raw_args or {})})
+    return out, errors
+
+
 async def _system_metrics_query_handler(
     args: dict, ctx: Any | None = None, **kwargs: Any
 ) -> ToolResult:
@@ -310,6 +356,22 @@ async def _optim_plan_handler(
     if plan is None:
         # 默认建议用户审批后由 apply_optim 生成 plan
         plan = []
+    # 2026-12-03: plan 结构**必须在提交时**校验 —— #11 就是每步写了
+    # {"action": "code_execution"} 而 apply_optim 读 step["tool"], 键名不一致
+    # 导致批准后零执行(5 步全判"不在白名单"), 而错误只回给模型、用户看不到。
+    # 与其等批准后才发现, 不如在这里拦下并让它改。
+    normalized, plan_errors = _normalize_plan(plan)
+    if plan_errors:
+        return ToolResult(
+            output="",
+            error=(
+                "plan 校验未通过, 未提交。请修正后重新提交:\n"
+                + "\n".join(plan_errors)
+                + '\n正确格式: [{"tool": "code_execution", "args": {...}}, ...]'
+                + f"(白名单: {sorted(_ALLOWED_PLAN_TOOLS)})"
+            ),
+        )
+    plan = normalized
     conn = None
     try:
         from private_agent.storage import db
@@ -409,7 +471,7 @@ async def _apply_optim_handler(
                 file_write_handler,
             )
 
-            allowed = {"code_execution", "file_write", "file_read"}
+            allowed = _ALLOWED_PLAN_TOOLS
             session_id = None
             if ctx is not None:
                 session_id = getattr(ctx, "session_id", None)
@@ -420,10 +482,12 @@ async def _apply_optim_handler(
                 if not isinstance(step, dict):
                     skipped.append(f"step{i}: 非法步骤(非 dict)")
                     continue
-                tool_name = str(step.get("tool", ""))
+                # 2026-12-03: 兼容历史 plan 的 action 键 —— #11 全篇用 action,
+                # 只读 tool 会让整份 plan 变成"零执行"。
+                tool_name = str(step.get("tool") or step.get("action") or "").strip()
                 step_args = dict(step.get("args") or {})
                 if tool_name not in allowed:
-                    skipped.append(f"step{i}[{tool_name}]: 不在白名单")
+                    skipped.append(f"step{i}[{tool_name or '空'}]: 不在白名单")
                     continue
                 try:
                     if tool_name == "code_execution":

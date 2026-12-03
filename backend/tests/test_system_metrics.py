@@ -463,3 +463,77 @@ async def test_monitor_tools_registered_only_for_monitor(conn):
     names2 = {t.name for t in r2.list_tools()}
     assert "system_metrics_query" in names2
     assert "apply_optim" in names2
+
+
+# ── plan 结构契约(2026-12-03) ────────────────────────────────────────────
+
+def test_normalize_plan_accepts_action_key():
+    """#11 的 plan 用 `action` 键, 必须被接受并归一为 `tool`。
+
+    2026-12-03: #11 每步写 {"action": "code_execution"}, 而 apply_optim 只读
+    step["tool"] → 全部判空 → 5 步零执行。批准后用户看到"没有任何结果"。
+    """
+    from private_agent.tools.builtins.monitor_tools import _normalize_plan
+
+    out, errs = _normalize_plan([
+        {"step": 1, "action": "code_execution", "desc": "备份文件"},
+        {"step": 2, "action": "file_write", "args": {"path": "a.py"}},
+    ])
+    assert errs == []
+    assert out == [
+        {"tool": "code_execution", "args": {}},
+        {"tool": "file_write", "args": {"path": "a.py"}},
+    ]
+
+
+def test_normalize_plan_rejects_bad_steps():
+    """缺工具名 / 非白名单工具 / 非对象步骤 都要被点名报错。"""
+    from private_agent.tools.builtins.monitor_tools import _normalize_plan
+
+    out, errs = _normalize_plan([
+        {"step": 1},
+        {"step": 2, "tool": "shell"},
+        "not-a-dict",
+        {"step": 4, "tool": "file_read", "args": "oops"},
+    ])
+    assert out == []
+    assert len(errs) == 4
+    assert any("缺 tool" in e for e in errs)
+    assert any("不在白名单" in e for e in errs)
+    assert any("不是对象" in e for e in errs)
+    assert any("args 必须是对象" in e for e in errs)
+
+
+async def test_optim_plan_rejects_invalid_plan_before_insert(conn, monkeypatch):
+    """非法 plan 必须在**提交时**就被拒绝, 不得落库。
+
+    否则用户会批准一份注定零执行的方案 —— 这正是 #11 发生的事:
+    提交成功 → 用户批准 → 执行 0 步 → 用户看不到任何结果。
+    """
+    from private_agent.tools.builtins.monitor_tools import _optim_plan_handler
+
+    before = await conn.fetchval("SELECT count(*) FROM optim_log")
+    tr = await _optim_plan_handler({"proposal": "t", "plan": [{"step": 1}]})
+    assert tr.error, "非法 plan 必须报错"
+    assert "校验未通过" in tr.error
+    after = await conn.fetchval("SELECT count(*) FROM optim_log")
+    assert after == before, "非法 plan 不得写入 optim_log"
+
+
+async def test_optim_plan_accepts_action_style_plan(conn, monkeypatch):
+    """action 风格的合法 plan 应能提交, 且落库时已归一为 tool 键。"""
+    from private_agent.tools.builtins.monitor_tools import _optim_plan_handler
+
+    tr = await _optim_plan_handler({
+        "proposal": "t",
+        "plan": [{"action": "code_execution", "args": {"code": "print(1)"}}],
+    })
+    assert not tr.error, tr.error
+    oid = int(tr.output.split("#id=")[1].split(" ")[0])
+    stored = await conn.fetchval(
+        "SELECT plan_json FROM optim_log WHERE id = $1", oid
+    )
+    import json as _json
+
+    parsed = _json.loads(stored) if isinstance(stored, str) else stored
+    assert parsed == [{"tool": "code_execution", "args": {"code": "print(1)"}}]
