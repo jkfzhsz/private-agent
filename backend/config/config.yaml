@@ -11,7 +11,7 @@ system:
   app_name: "Private Agent"
   # 单一版本源(2026-09-07 S6): 全项目以此为准, frontend/package.json
   # 须保持一致 —— 由 tests/test_version_consistency.py 守护, 漂移即红。
-  version: "0.6.0"
+  version: "0.6.2"
   workspace_root: "${PA_USER_DATA}"         # 工作区根目录(打包版=userData, 程序/用户数据分离)
   sidecar:
     memory_limit_mb: 1536                  # Python Sidecar 内存上限 [runtime]
@@ -272,7 +272,11 @@ kb:
   embedding:
     # 0.5.1: 固定 bge-small-zh-v1.5(512 维, ModelScope 官方) —— 本机 7.6GB 内存下 bge-m3 OOM;
     # padding 至 storage_dim(1024) 与 DB vector(1024) 对齐。
-    # C3 单一模型纪律: 切换模型 = 全量重灌, 由启动自检程序强制, 勿运行时改。    local_default: "BAAI/bge-small-zh-v1.5"
+    # C3 单一模型纪律: 切换模型 = 全量重灌, 由启动自检程序强制, 勿运行时改。
+    # 2026-12-13 修复: 本行原被上一行注释吞掉(同一行尾部), 导致该配置项恒为 None,
+    # 全靠 EmbeddingService 内部默认值兜底 —— 改这里不会生效, 且 vec_model 标识不可靠。
+    local_default: "BAAI/bge-small-zh-v1.5"  # [runtime]
+
     local_light: "BAAI/bge-small-zh-v1.5"  # [runtime]
     # 模型本地路径(直接模型目录: ModelScope 官方 BAAI/bge-small-zh-v1.5,
     # 512 维, 2026-08-09 下载至 kb-model-cache/modelscope)。
@@ -590,6 +594,9 @@ tools:
       # 被 ReactLoop 外圈 wait_for 30s 截断, 无涯传的 timeout 参数无效。
       pytest_run: 300
       search_knowledge: 10
+      # 2026-12-15: search_lessons 首次调用需 embedding 冷启动（实测 30s 超时）；
+      # 另配 main startup 后台 warm（治本），此处 90s 为双保险。
+      search_lessons: 90
       delegate_subtask: 1860  # V1.5 项-1: 委派工具兜底上限。2026-08-13 修复:
                               # 原 300s 与 max_total_lifetime(300s) 同值且过短, 误杀
                               # 心跳正常的慢任务(搜索类 20+ 次检索 300s 不够), 且 wait_for

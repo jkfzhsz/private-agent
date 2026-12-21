@@ -35,6 +35,9 @@ dependencies:
     safety_level_override: safe
   - name: memory_search
     safety_level_override: safe
+  # 2026-12-15 M5: 经验检索入口（search_lessons 是内置工具但此前三个场景 skill 都未绑定 → 模型看不到）
+  - name: search_lessons
+    safety_level_override: safe
   - name: web_search
     safety_level_override: safe
 permissions:

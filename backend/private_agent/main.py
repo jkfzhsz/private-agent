@@ -966,6 +966,18 @@ async def _get_system_prompt(cfg, session_id: int, conn):
         base_prompt = f"{base_prompt}{runtime_guidelines}"
     except Exception:  # noqa: BLE001
         _logger.warning("runtime guidelines injection failed", exc_info=True)
+    # 2026-12-13: 常驻注入「交付与安全规范」——来源 = skill_lessons 存量处置中
+    # 判定"转常驻"的 18 条（spec §4.3 / §4.4）。这类规范十次有八次想不起要检索，
+    # 靠 recall 必然失效，故常驻。内容在 config/prompt_segments/delivery_and_safety.md，
+    # 改规则不必改代码；注入失败静默（绝不阻断会话）。
+    try:
+        from private_agent.core.prompt_segments import load_delivery_and_safety
+
+        delivery_rules = load_delivery_and_safety()
+        if delivery_rules:
+            base_prompt = f"{base_prompt}\n\n---\n\n{delivery_rules}"
+    except Exception:  # noqa: BLE001
+        _logger.warning("delivery rules injection failed", exc_info=True)
     # 0.6.0 P1 会议室(W3): 注入「会议室约定」——共享目录分工(artifacts/ 放产物、
     # notes/ 记交接)与主持人/成员各自职责。触发条件 = room_meta 非空:
     #   · kind='room' → 主持人视角(统筹 / 委派角色 / 收口复用上游产物);
@@ -2571,6 +2583,23 @@ async def _on_startup() -> None:
     except Exception:  # noqa: BLE001
         _logger.warning("metrics collector init failed", exc_info=True)
     _scheduler.start()
+    # 2026-12-15: 后台预热 embedding —— search_lessons 首次调用冷启动（加载 bge 模型）
+    # 实测超 30s tool timeout。走 search_lessons 同一模块单例 `_EMB_SVC`（warm 的就是
+    # 它调用的那个实例）；不阻塞启动、失败仅告警（检索有降级路径）。
+    async def _warm_embedding() -> None:
+        try:
+            from private_agent.tools.builtins import search_lessons as _sl
+
+            svc = _sl._get_embedding_svc()
+            await svc.embed_single("warmup")
+            _logger.info("embedding warm-up done (search_lessons ready)")
+        except Exception as e:  # noqa: BLE001 - 预热失败不影响启动
+            _logger.warning("embedding warm-up failed: %s", e)
+
+    try:
+        app.state._warm_embedding_task = asyncio.create_task(_warm_embedding())
+    except Exception:  # noqa: BLE001
+        _logger.warning("embedding warm-up task spawn failed", exc_info=True)
 
 
 async def _load_cfg_with_runtime() -> dict:
@@ -2665,7 +2694,7 @@ def _inject_rag_paths(cfg: dict) -> None:
     Args:
         cfg: 合并后的配置 dict(含 config_runtime 覆盖)。
     """
-    emb_cfg = (cfg.get("knowledge") or {}).get("embedding") or {}
+    emb_cfg = (cfg.get("kb") or {}).get("embedding") or {}
     extra_path = emb_cfg.get("extra_python_path", "")
     if extra_path:
         from private_agent.knowledge.embedding_service import apply_extra_python_path

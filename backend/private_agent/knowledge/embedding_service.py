@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 import time
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,10 @@ class EmbeddingService:
         self._config = config or {}
         self._model_registry = model_registry
         self._lru_cache_size = self._config.get("lru_cache_size", 512)
+        # 2026-12-13: query 向量缓存改为实例级 OrderedDict（原 @lru_cache 挂在
+        # async 方法上会缓存 coroutine，重复 query 第二次必抛
+        # "cannot reuse already awaited coroutine"）。
+        self._query_cache: OrderedDict[str, tuple[float, ...]] = OrderedDict()
         # 0.5.1 D4(2026-08-27): 可选指标回调(异步, 收 dict[str, float] 纯数值
         # stats)。由 factory 装配点注入写 system_metrics 的 sink ——
         # EmbeddingService 本身保持无 DB 依赖, 监控链路失败不影响主流程。
@@ -251,18 +256,34 @@ class EmbeddingService:
         )
         return [[0.0] * self._storage_dim for _ in chunks]
 
-    @lru_cache(maxsize=512)
     async def _embed_query_cached(
         self, query: str
     ) -> tuple[float, ...]:
         """query 向量 LRU 缓存(蓝图 §4.10 LRU 缓存)。
 
-        使用 lru_cache,key=query 文本,有效期直到 cache_clear()。
+        **2026-12-13 修复（重要）**：原实现 `@lru_cache(maxsize=512)` 直接装饰
+        async 方法 —— 这是经典陷阱：lru_cache 缓存的是 **coroutine 对象**，
+        不是返回的向量。同一 query 第二次调用会拿到已耗尽的 coroutine，
+        抛 `RuntimeError: cannot reuse already awaited coroutine`。
+        影响所有 embed_single 调用方（search_knowledge / auto_retrieve /
+        search_lessons）：**同一会话重复问同一句话 → 第二次检索直接失败**。
+
+        改为实例级 OrderedDict 手工 LRU：缓存的是 tuple 向量，且与
+        `clear_query_cache()` 的语义保持一致。
         """
+        hit = self._query_cache.get(query)
+        if hit is not None:
+            self._query_cache.move_to_end(query)
+            return hit
         if self._worker_pool is None:
-            return tuple([0.0] * self._storage_dim)
-        vectors = await self._embed_texts([query])
-        return tuple(vectors[0])
+            vec: tuple[float, ...] = tuple([0.0] * self._storage_dim)
+        else:
+            vectors = await self._embed_texts([query])
+            vec = tuple(vectors[0])
+        self._query_cache[query] = vec
+        if len(self._query_cache) > max(1, int(self._lru_cache_size)):
+            self._query_cache.popitem(last=False)
+        return vec
 
     def get_model_dim(self) -> int:
         """模型真实输出维(m3 → 1024; bge-small 系 → 512)。"""
@@ -274,7 +295,7 @@ class EmbeddingService:
 
     def clear_query_cache(self) -> None:
         """清理 query 向量 LRU 缓存(蓝图 §4.10 每 10 分钟触发)。"""
-        self._embed_query_cached.cache_clear()
+        self._query_cache.clear()
         logger.info("Query embedding LRU cache cleared")
 
     @staticmethod

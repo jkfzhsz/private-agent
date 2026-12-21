@@ -90,8 +90,9 @@ def test_inject_rag_paths_applies_extra_python_path(monkeypatch, tmp_path):
     try:
         from private_agent.main import _inject_rag_paths
 
+        # 2026-12-15: 配置 key 已统一为 kb（与 config.yaml / admin GET 一致）
         cfg = {
-            "knowledge": {
+            "kb": {
                 "embedding": {
                     "extra_python_path": str(extra_dir),
                     "model_path": "",

@@ -41,6 +41,10 @@ _VALID_EVENT_TYPES = frozenset(
         # (Stable Zone 记忆/KB、hook additionalContext、状态栏、system_capabilities)
         # 落 context_injected 事件, 实现 DSH "model-visible means logged"。
         "context_injected",
+        # 2026-12-15 M4(spec §2.5): 被三条硬门拒收的记录留痕。
+        # **有意持久化**（用于统计门一拒绝率 A2、发现"某族恒被拒"），
+        # 与 turn_paused/iteration_limit_reached 这类瞬态事件性质不同，不可 persist=False。
+        "gate_rejected",
     }
 )
 

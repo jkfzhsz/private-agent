@@ -809,7 +809,7 @@ def _build_kb_processor(cfg: dict):
         DocumentProcessor,
     )
 
-    chunking = (cfg.get("knowledge") or {}).get("chunking") or {}
+    chunking = (cfg.get("kb") or {}).get("chunking") or {}
     params = dict(DEFAULT_CHUNK_PARAMS)
     for doc_type, overrides in chunking.items():
         if not isinstance(overrides, dict):
@@ -840,7 +840,7 @@ async def get_knowledge_config():
     from private_agent.knowledge.document_processor import DEFAULT_CHUNK_PARAMS
 
     chunking = dict(DEFAULT_CHUNK_PARAMS)
-    merged = (cfg.get("knowledge") or {}).get("chunking") or {}
+    merged = (cfg.get("kb") or {}).get("chunking") or {}
     for doc_type, overrides in merged.items():
         if isinstance(overrides, dict):
             chunking[doc_type] = {**chunking.get(doc_type, {}), **overrides}
@@ -868,7 +868,7 @@ async def update_knowledge_config(body: KnowledgeConfigRequest):
                 if iv <= 0:
                     continue
                 await _set_runtime(
-                    conn, f"knowledge.chunking.{doc_type}.{k}", iv
+                    conn, f"kb.chunking.{doc_type}.{k}", iv
                 )
     finally:
         await conn.close()
@@ -902,7 +902,7 @@ async def get_knowledge_rag_config():
         {"model_path": str, "extra_python_path": str}
     """
     cfg = await _load_cfg()
-    emb_cfg = (cfg.get("knowledge") or {}).get("embedding") or {}
+    emb_cfg = (cfg.get("kb") or {}).get("embedding") or {}
     return {
         "model_path": str(emb_cfg.get("model_path", "")),
         "extra_python_path": str(emb_cfg.get("extra_python_path", "")),
@@ -922,12 +922,12 @@ async def update_knowledge_rag_config(body: KnowledgeRagConfigRequest):
     try:
         if body.extra_python_path is not None:
             await _set_runtime(
-                conn, "knowledge.embedding.extra_python_path",
+                conn, "kb.embedding.extra_python_path",
                 body.extra_python_path,
             )
         if body.model_path is not None:
             await _set_runtime(
-                conn, "knowledge.embedding.model_path",
+                conn, "kb.embedding.model_path",
                 body.model_path,
             )
     finally:

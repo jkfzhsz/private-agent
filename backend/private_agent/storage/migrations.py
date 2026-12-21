@@ -5,9 +5,12 @@ B4.1:执行 schema.sql 创建 13 张表(蓝图 §9.14 全表清单)。
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import asyncpg
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_FILE = Path(__file__).parent / "schema.sql"
 
@@ -45,6 +48,8 @@ async def migrate_react_events_event_type_check(conn: asyncpg.Connection) -> Non
             and "subagent" in def_text
             # 0.5.1 A-1(2026-08-15): context_injected 上下文注入审计
             and "context_injected" in def_text
+            # 2026-12-15 M4(spec §2.5): gate_rejected 拒收留痕
+            and "gate_rejected" in def_text
         ):
             continue
         # 旧 CHECK, DROP 后 ADD 新 CHECK(20 种, 含子代理可观测事件 + 注入审计)
@@ -62,7 +67,8 @@ async def migrate_react_events_event_type_check(conn: asyncpg.Connection) -> Non
                 'tool_confirmation_required', 'tool_confirmation_result',
                 'tool_loop_detected',
                 'subagent',
-                'context_injected'
+                'context_injected',
+                'gate_rejected'
             ))
             """
         )
@@ -223,6 +229,196 @@ async def migrate_all(conn: asyncpg.Connection) -> None:
     )
     # 0.6.0 D-4(2026-08-28): mission_lessons 跨任务经验表(§4.4.1 第三级)
     await _migrate_mission_lessons_table(conn)
+    # 2026-12-13: skill_lessons 能力沉淀契约列(15 列 / 3 约束 / 5 索引, 幂等)
+    # 依据 docs/spec-2026-12-13-task-signature-and-gates.md;
+    # 不并入此处则打包版/新环境启动不会自建这些列, 回填数据无处落地。
+    await migrate_skill_lessons_capability(conn)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 2026-12-13 skill_lessons 能力沉淀契约（spec-2026-12-13-task-signature-and-gates）
+# ══════════════════════════════════════════════════════════════════════════
+
+# 新增列清单（自检用，须与下面语句保持同步）
+_SKILL_CAP_COLUMNS = (
+    "family", "input_kind", "output_kind", "tool_fingerprint",
+    "procedure", "artifacts", "counterfactual", "vec", "vec_model",
+    "sample_count", "use_count", "last_used_at", "legacy",
+    "archived_reason", "divergence_of",
+)
+_SKILL_CAP_INDEXES = (
+    "idx_lessons_sig", "idx_lessons_fp", "idx_lessons_div",
+    "idx_lessons_legacy", "idx_lessons_vec",
+)
+_SKILL_CAP_CONSTRAINTS = (
+    "chk_lessons_family", "chk_lessons_archived_reason", "chk_lessons_json_arrays",
+)
+
+
+async def migrate_skill_lessons_capability(conn: asyncpg.Connection) -> dict:
+    """skill_lessons 能力沉淀契约迁移（幂等，2026-12-13）。
+
+    设计：
+    - 新增列全部可空或带默认值，不改写存量行（不重写表）。
+    - 约束用 NOT VALID：只约束新写入，不扫描存量。
+    - `vec` 维度 1024，与 `kb_chunks.embedding` 同空间（`embed_single` padding 至
+      STORAGE_DIM），因此 HNSW 参数与 KB 保持一致。
+
+    Args:
+        conn: asyncpg 连接。
+
+    Returns:
+        {"columns": 15, "indexes": 5, "constraints": 3, "skipped": bool}
+
+    Raises:
+        RuntimeError: 表存在但自检不达标。
+    """
+    has_tbl = await conn.fetchval(
+        "SELECT to_regclass('public.skill_lessons') IS NOT NULL"
+    )
+    if not has_tbl:
+        return {"skipped": True, "reason": "skill_lessons 不存在"}
+
+    has_vec = await conn.fetchval(
+        "SELECT count(*) FROM pg_extension WHERE extname='vector'"
+    )
+
+    # 1. 任务签名（§1.1）
+    await conn.execute(
+        """
+        ALTER TABLE skill_lessons
+            ADD COLUMN IF NOT EXISTS family           VARCHAR(32),
+            ADD COLUMN IF NOT EXISTS input_kind       VARCHAR(16),
+            ADD COLUMN IF NOT EXISTS output_kind      VARCHAR(16),
+            ADD COLUMN IF NOT EXISTS tool_fingerprint CHAR(8)
+        """
+    )
+    # 2. 可执行载体（§2.2）+ 门一产物（§2.1）
+    await conn.execute(
+        """
+        ALTER TABLE skill_lessons
+            ADD COLUMN IF NOT EXISTS procedure      JSONB NOT NULL DEFAULT '[]'::jsonb,
+            ADD COLUMN IF NOT EXISTS artifacts      JSONB NOT NULL DEFAULT '[]'::jsonb,
+            ADD COLUMN IF NOT EXISTS counterfactual JSONB
+        """
+    )
+    # 3. 存留治理（§3 / §4）
+    await conn.execute(
+        """
+        ALTER TABLE skill_lessons
+            ADD COLUMN IF NOT EXISTS sample_count    INT     NOT NULL DEFAULT 1,
+            ADD COLUMN IF NOT EXISTS use_count       INT     NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS last_used_at    TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS legacy          BOOLEAN NOT NULL DEFAULT FALSE,
+            ADD COLUMN IF NOT EXISTS archived_reason VARCHAR(32)
+        """
+    )
+    # 4. 偏差检测（§2.4）—— 自引用外键
+    await conn.execute(
+        """
+        ALTER TABLE skill_lessons
+            ADD COLUMN IF NOT EXISTS divergence_of BIGINT
+                REFERENCES skill_lessons(id) ON DELETE SET NULL
+        """
+    )
+    # 5. 语义索引（§1.1）—— 依赖 pgvector
+    if has_vec:
+        await conn.execute(
+            """
+            ALTER TABLE skill_lessons
+                ADD COLUMN IF NOT EXISTS vec       vector(1024),
+                ADD COLUMN IF NOT EXISTS vec_model VARCHAR(64)
+            """
+        )
+    else:
+        logger.warning(
+            "pgvector 未安装: 跳过 skill_lessons.vec，向量检索将降级为关键词"
+        )
+
+    # 6. 约束（NOT VALID：只约束新写入）
+    await conn.execute(
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_lessons_family') THEN
+                ALTER TABLE skill_lessons ADD CONSTRAINT chk_lessons_family CHECK (
+                    family IS NULL OR family IN (
+                        'doc_edit', 'data_derive', 'info_collect', 'visual_output',
+                        'code_debug', 'env_ops', 'orchestrate', 'doc_translate',
+                        'code_modify', 'memory_ops', 'academic_coach', 'other'
+                    )
+                ) NOT VALID;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_lessons_archived_reason') THEN
+                ALTER TABLE skill_lessons ADD CONSTRAINT chk_lessons_archived_reason CHECK (
+                    archived_reason IS NULL OR archived_reason IN (
+                        'boundary_consult', 'to_system_prompt', 'absorbed',
+                        'pre_gate', 'superseded'
+                    )
+                ) NOT VALID;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_lessons_json_arrays') THEN
+                ALTER TABLE skill_lessons ADD CONSTRAINT chk_lessons_json_arrays CHECK (
+                    jsonb_typeof(procedure) = 'array' AND jsonb_typeof(artifacts) = 'array'
+                ) NOT VALID;
+            END IF;
+        END $$;
+        """
+    )
+
+    # 7. 索引
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lessons_sig "
+        "ON skill_lessons(family, scope) WHERE is_active"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lessons_fp "
+        "ON skill_lessons(family, tool_fingerprint) WHERE is_active"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lessons_div "
+        "ON skill_lessons(divergence_of) WHERE divergence_of IS NOT NULL"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lessons_legacy "
+        "ON skill_lessons(legacy) WHERE legacy"
+    )
+    if has_vec:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lessons_vec "
+            "ON skill_lessons USING hnsw (vec vector_cosine_ops) "
+            "WITH (m = '16', ef_construction = '128')"
+        )
+
+    # 8. 自检（不达标抛异常，由 run_all 的调用方决定是否阻断）
+    n_col = await conn.fetchval(
+        "SELECT count(*) FROM information_schema.columns "
+        "WHERE table_name='skill_lessons' AND column_name = ANY($1::text[])",
+        list(_SKILL_CAP_COLUMNS),
+    )
+    n_idx = await conn.fetchval(
+        "SELECT count(*) FROM pg_indexes "
+        "WHERE tablename='skill_lessons' AND indexname = ANY($1::text[])",
+        list(_SKILL_CAP_INDEXES),
+    )
+    n_con = await conn.fetchval(
+        "SELECT count(*) FROM pg_constraint "
+        "WHERE conrelid='skill_lessons'::regclass AND conname = ANY($1::text[])",
+        list(_SKILL_CAP_CONSTRAINTS),
+    )
+    expect_col = len(_SKILL_CAP_COLUMNS) if has_vec else len(_SKILL_CAP_COLUMNS) - 2
+    expect_idx = len(_SKILL_CAP_INDEXES) if has_vec else len(_SKILL_CAP_INDEXES) - 1
+    if (n_col, n_idx, n_con) != (expect_col, expect_idx, len(_SKILL_CAP_CONSTRAINTS)):
+        raise RuntimeError(
+            f"skill_lessons 能力契约自检失败: columns={n_col}/{expect_col} "
+            f"indexes={n_idx}/{expect_idx} constraints={n_con}/{len(_SKILL_CAP_CONSTRAINTS)}"
+        )
+    return {
+        "columns": n_col,
+        "indexes": n_idx,
+        "constraints": n_con,
+        "skipped": False,
+    }
 
 
 async def _migrate_mission_lessons_table(conn: asyncpg.Connection) -> None:

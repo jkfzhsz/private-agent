@@ -53,6 +53,9 @@ class ReflectionResult:
     lesson_category: str = "domain_skill"  # domain_skill / project_evolution / cross_domain
     tool_chain: list[str] = field(default_factory=list)
     importance: float = 0.5
+    # 2026-12-15 M4(spec §2): 门一/门二所需的产物（LLM 一次产出）
+    procedure: list[dict] = field(default_factory=list)
+    counterfactual: dict | None = None
 
 
 # 领域智能体反思模板（子瞻/白圭/清和用）
@@ -69,7 +72,13 @@ DOMAIN_REFLECTION_PROMPT_TEMPLATE = """你是一个领域经验总结者。请�
   "lesson_type": "success" | "failure" | "correction",
   "task_summary": "一句话任务摘要",
   "lesson_content": "经验内容：成功模式/失败教训/纠正点。要具体可操作，不要泛泛而谈",
-  "importance": 0.0-1.0 之间的浮点数（成功=0.3-0.7，失败=0.7-1.0，纠正=0.6-0.9）
+  "procedure": [
+    {{"order": 1, "action": "这一步具体做什么（至少 8 个字，写具体动作）",
+      "tool": "tool:builtin:file_read",
+      "args_hint": "参数提示（如 path=D:/x.py 或 query=...）",
+      "check": "这一步如何验证成功"}}
+  ],
+  "counterfactual": {{"without": "若无此经验，下次我会 <具体动作X>", "correct": "但正确做法是 <具体动作Y>"}}
 }}
 
 规则：
@@ -78,6 +87,15 @@ DOMAIN_REFLECTION_PROMPT_TEMPLATE = """你是一个领域经验总结者。请�
 - correction：用户纠正了模型行为，提炼行为修正点
 - 经验内容要具体（如"用 pd.to_datetime(errors='coerce') 处理日期列"），不要泛泛（如"注意数据类型"）
 - 聚焦领域技巧（如 pandas 套路、估值模型、设计原则），不涉及代码重构
+- procedure：按本轮实际做法列 2–6 步（order 连续从 1）；每步 action ≥ 8 字且写具体动作；
+  tool 必须写 **capability-ref**：内置工具写 tool:builtin:<工具名>（如 tool:builtin:file_read），
+  MCP 工具写 tool:mcp:<server>/<tool>，**绝不写裸工具名**；每步尽量给 args_hint 与 check；
+  含 tool 或 check 的步骤不低于 60%，第 1 步必须含 tool 或 check
+- **无做法出口**：若本轮是闲聊 / 陪伴 / 纯知识问答 / 一次性事实 / 流水账（本来下次照做也是同样做法），
+  没有可复用的做法：`procedure` 输出 `[]`，`counterfactual` 输出 `{{"without": "", "correct": ""}}`，
+  `lesson_content` 输出 ""。**不要为了填满格式编造工具或步骤。**
+- counterfactual：without/correct 都 ≥ 12 字且不雷同，至少含一个具体锚点（工具名/数值/字段名/域名等）；
+  **若这次任务没有可复用信息量（闲聊、一次性事实、流水账），输出 "without": "", "correct": ""**（不要为了填满格式编造）
 """
 
 # 无涯项目进化反思模板（主智能体用）
@@ -94,7 +112,13 @@ PROJECT_EVOLUTION_REFLECTION_PROMPT_TEMPLATE = """你是一个项目进化经验
   "lesson_type": "success" | "failure" | "correction",
   "task_summary": "一句话改进任务摘要",
   "lesson_content": "经验内容：代码重构模式/架构优化技巧/Bug 修复套路/性能改进方法。要具体可操作，包含模式名称与适用场景",
-  "importance": 0.0-1.0 之间的浮点数（成功=0.4-0.7，失败=0.7-1.0，纠正=0.6-0.9）
+  "procedure": [
+    {{"order": 1, "action": "这一步具体做什么（至少 8 个字，写具体动作）",
+      "tool": "tool:builtin:file_read",
+      "args_hint": "参数提示（如 path=D:/x.py 或 query=...）",
+      "check": "这一步如何验证成功"}}
+  ],
+  "counterfactual": {{"without": "若无此经验，下次我会 <具体动作X>", "correct": "但正确做法是 <具体动作Y>"}}
 }}
 
 规则：
@@ -103,6 +127,15 @@ PROJECT_EVOLUTION_REFLECTION_PROMPT_TEMPLATE = """你是一个项目进化经验
 - correction：用户纠正了改进方向，提炼行为修正点（如"应优先 YAGNI 而非抽象"）
 - 经验内容要具体（如"重复模式 >=3 处时提取函数，用 SearchReplace 工具改"），不要泛泛（如"注意代码质量"）
 - 聚焦项目级进化（代码/架构/Skill prompt/性能），不涉及领域专业技巧
+- procedure：按本轮实际做法列 2–6 步（order 连续从 1）；每步 action ≥ 8 字且写具体动作；
+  tool 必须写 **capability-ref**：内置工具写 tool:builtin:<工具名>（如 tool:builtin:file_read），
+  MCP 工具写 tool:mcp:<server>/<tool>，**绝不写裸工具名**；每步尽量给 args_hint 与 check；
+  含 tool 或 check 的步骤不低于 60%，第 1 步必须含 tool 或 check
+- **无做法出口**：若本轮是闲聊 / 陪伴 / 纯知识问答 / 一次性事实 / 流水账（本来下次照做也是同样做法），
+  没有可复用的做法：`procedure` 输出 `[]`，`counterfactual` 输出 `{{"without": "", "correct": ""}}`，
+  `lesson_content` 输出 ""。**不要为了填满格式编造工具或步骤。**
+- counterfactual：without/correct 都 ≥ 12 字且不雷同，至少含一个具体锚点（工具名/数值/字段名/域名等）；
+  **若这次任务没有可复用信息量（闲聊、一次性事实、流水账），输出 "without": "", "correct": ""**（不要为了填满格式编造）
 """
 
 
@@ -233,6 +266,16 @@ class ReflectionEngine:
                 if text.startswith("json"):
                     text = text[4:]
             data = json.loads(text)
+            proc = data.get("procedure")
+            if not isinstance(proc, list):
+                proc = []
+            cf_raw = data.get("counterfactual")
+            cf: dict | None = None
+            if isinstance(cf_raw, dict):
+                cf = {
+                    "without": str(cf_raw.get("without") or "").strip(),
+                    "correct": str(cf_raw.get("correct") or "").strip(),
+                }
             return ReflectionResult(
                 scope=scope,
                 task_summary=data.get("task_summary", ""),
@@ -240,6 +283,8 @@ class ReflectionEngine:
                 lesson_content=data.get("lesson_content", ""),
                 lesson_category=lesson_category,
                 importance=float(data.get("importance", 0.5)),
+                procedure=proc,
+                counterfactual=cf,
             )
         except (json.JSONDecodeError, ValueError, KeyError) as e:
             logger.warning("reflection_parse_failed scope=%s error=%s content=%s", scope, e, content[:200])

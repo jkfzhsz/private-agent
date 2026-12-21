@@ -90,7 +90,7 @@ class TestFrontendDesignSkillE2E:
                 expected_tools = {
                     "code_execution", "datetime", "file_read",
                     "file_write", "search_knowledge", "memory_search",
-                    "web_search",
+                    "search_lessons", "web_search",
                 }
                 assert set(tool_names) == expected_tools, (
                     f"expected {expected_tools}, got {set(tool_names)}"

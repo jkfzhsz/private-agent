@@ -93,7 +93,7 @@ class TestOfficeSkillE2E:
                 expected_tools = {
                     "calculator", "code_execution", "datetime",
                     "file_read", "file_write", "search_knowledge",
-                    "memory_search", "web_search",
+                    "memory_search", "search_lessons", "web_search",
                 }
                 assert set(tool_names) == expected_tools, (
                     f"expected {expected_tools}, got {set(tool_names)}"

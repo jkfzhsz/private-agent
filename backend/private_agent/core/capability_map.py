@@ -122,7 +122,10 @@ async def build_state_snapshot(
         lines.append("原生记忆: 统计不可用")
 
     # embedding 模型(静态配置, 单一模型纪律)
-    emb = (cfg.get("knowledge") or {}).get("embedding") or {}
+    # 2026-12-13 修复: 原读 cfg["knowledge"]["embedding"] —— 该路径不存在，
+    # 实际配置段是 cfg["kb"]["embedding"](config.yaml 顶层 `kb:`),
+    # 导致这里一直取默认值（默认恰好等于实际值，故一直没暴露）。
+    emb = (cfg.get("kb") or {}).get("embedding") or {}
     model = emb.get("local_default", "BAAI/bge-small-zh-v1.5")
     dim = emb.get("storage_dim", 1024)
     lines.append(f"embedding: {model}(存储 {dim} 维)")

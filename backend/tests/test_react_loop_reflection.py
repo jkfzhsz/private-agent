@@ -53,6 +53,23 @@ async def _create_session(
     )
 
 
+class _FakeGateAdd:
+    """假门链：直接返回 add 决策（M4 后 _maybe_reflect 走 _persist_gated_lesson）。"""
+
+    def __init__(self) -> None:
+        self.draft = None
+
+    async def check(self, draft, *, conn):
+        from private_agent.skills.gate_pipeline import GateDecision
+
+        self.draft = draft
+        return GateDecision(
+            action="add", family="doc_edit", fingerprint="f" * 8,
+            procedure=(), counterfactual=None, input_kind="text",
+            output_kind="answer", vec=(0.1,), vec_model="m",
+        )
+
+
 class _MockAdapter:
     """mock 适配器: 直接返回 final 文本(单轮无工具)。"""
 
@@ -115,6 +132,8 @@ def test_final_branch_triggers_reflection_with_scope():
                 reflection_engine=reflection,
                 evolution_repo=evolution_repo,
             )
+            # 2026-12-15 M4: 注入假门链（真实 GatePipeline 需 embedding/LLM 外部依赖）
+            loop._gate_pipeline = _FakeGateAdd()
             await loop.run_turn("帮我清洗销售数据")
             return {
                 "state": loop.state,
@@ -278,3 +297,6 @@ class _ReflectionResultStub:
         self.lesson_content = kwargs.get("lesson_content", "")
         self.tool_chain = kwargs.get("tool_chain", [])
         self.importance = kwargs.get("importance", 0.5)
+        # 2026-12-15 M4: 三门链路需要 procedure / counterfactual（ReflectionResult 新字段）
+        self.procedure = kwargs.get("procedure", [])
+        self.counterfactual = kwargs.get("counterfactual", None)

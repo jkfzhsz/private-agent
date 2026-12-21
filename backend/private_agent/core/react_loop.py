@@ -2491,19 +2491,92 @@ class ReactLoop:
                 had_error=had_error,
             )
             if result is not None:
-                from private_agent.skills.evolution_repo import SkillLesson
-                await self._evolution_repo.add(SkillLesson(
-                    scope=result.scope,
-                    lesson_category=result.lesson_category,
-                    task_summary=result.task_summary,
-                    lesson_type=result.lesson_type,
-                    lesson_content=result.lesson_content,
-                    tool_chain=result.tool_chain,
-                    source_session_id=self._session_id,
-                    importance=result.importance,
-                ))
+                # 2026-12-15 M4(spec §2): 三条硬门决策后写库；门失败只留痕不阻断对话
+                await self._persist_gated_lesson(result)
         except Exception as e:
             self._logger.warning("reflection_persist_failed scope=%s error=%s", scope, e)
+
+    def _get_gate_pipeline(self):
+        """M4(2026-12-15): 懒构造三条硬门管线（每 ReactLoop 实例一个）。"""
+        pipe = getattr(self, "_gate_pipeline", None)
+        if pipe is None:
+            from private_agent.core.capability_registry import CapabilityRegistry
+            from private_agent.skills.gate_pipeline import GatePipeline
+
+            pipe = GatePipeline(
+                registry=CapabilityRegistry(self._cfg),
+                cfg=self._cfg,
+            )
+            self._gate_pipeline = pipe
+        return pipe
+
+    async def _persist_gated_lesson(self, result: Any) -> None:
+        """M4(2026-12-15): 三条硬门决策后写库（spec §2 / §2.5）。
+
+        - drop → `gate_rejected` 事件留痕（不写 skill_lessons）
+        - merge → `apply_merge`（sample_count++ / procedure 取更详细者）
+        - add / divergence → `EvolutionRepo.add`（带 family/procedure/vec 等）
+        """
+        from private_agent.skills.evolution_repo import SkillLesson
+        from private_agent.skills.gate_pipeline import LessonDraft
+        from private_agent.skills.gates import apply_merge
+        from private_agent.skills.importance import compute_importance
+
+        pipeline = self._get_gate_pipeline()
+        draft = LessonDraft(
+            task_summary=result.task_summary,
+            lesson_content=result.lesson_content,
+            lesson_type=result.lesson_type,
+            scene=result.scope,
+            family=None,
+            procedure=result.procedure,
+            counterfactual=result.counterfactual,
+            tool_refs=result.tool_chain,
+            tool_calls=[],
+        )
+        decision = await pipeline.check(draft, conn=self._conn)
+
+        if decision.action == "drop":
+            await self._emit_event(
+                "gate_rejected",
+                payload={
+                    "gate": decision.failed_gate,
+                    "reason": decision.code,
+                    "family": decision.family or "",
+                    "task_summary": (result.task_summary or "")[:200],
+                    "session_id": self._session_id,
+                    "turn": self._turn,
+                },
+            )
+            return
+
+        if decision.action == "merge":
+            await apply_merge(
+                self._conn, target_id=decision.target_id,
+                new_procedure=decision.procedure)
+            return
+
+        await self._evolution_repo.add(SkillLesson(
+            scope=result.scope,
+            lesson_category=result.lesson_category,
+            task_summary=result.task_summary,
+            lesson_type=result.lesson_type,
+            lesson_content=result.lesson_content,
+            tool_chain=result.tool_chain,
+            source_session_id=self._session_id,
+            # 2026-12-15 M6(spec §3): importance 用派生公式（模型不再自评）
+            importance=compute_importance(lesson_type=result.lesson_type),
+            family=decision.family,
+            tool_fingerprint=decision.fingerprint,
+            procedure=list(decision.procedure),
+            counterfactual=decision.counterfactual,
+            input_kind=decision.input_kind,
+            output_kind=decision.output_kind,
+            vec=list(decision.vec) if decision.vec else None,
+            vec_model=decision.vec_model or None,
+            divergence_of=(decision.target_id
+                           if decision.action == "divergence" else None),
+        ))
 
     async def _collect_failure(
         self,

@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -39,6 +40,8 @@ __all__ = [
 # 经验库统计的 scope 列表(与 _SCOPE_CATEGORY_MAP 对齐)
 _SCENES = ["office", "data_analysis", "frontend_design", "monitor", "global"]
 
+logger = logging.getLogger(__name__)
+
 
 def _build_review_queue_repo(cfg: dict[str, Any]) -> ReviewQueueRepo:
     """构造 ReviewQueueRepo(同 api/eval.py 模式, 测试可 monkeypatch)。
@@ -48,6 +51,27 @@ def _build_review_queue_repo(cfg: dict[str, Any]) -> ReviewQueueRepo:
     workspace_root = cfg.get("system", {}).get("workspace_root", ".")
     queue_file = os.path.join(workspace_root, ".eval_review_queue.json")
     return ReviewQueueRepo(queue_file=queue_file)
+
+
+
+# ── A6（spec §4.6）：other 族过门二比例告警阈值 ─────────────────────────
+OTHER_GATED_ALERT_RATIO = 0.30
+
+
+def other_family_alert(other_total: int, other_gated: int) -> str | None:
+    """A6 断言：`other` 中通过门二（procedure 非空）比例 > 30% → 词表失效告警。
+
+    含义：`other` 是兜底族；若它里面大量经验其实过得了门二（有可执行 procedure），
+    说明分类词表分不出它们 → 词表失效（A6 要求告警）。
+    """
+    if other_total <= 0:
+        return None
+    ratio = other_gated / other_total
+    if ratio > OTHER_GATED_ALERT_RATIO:
+        return (f"⚠️ 任务族告警（A6）：other 族过门二比例 {ratio:.0%} "
+                f"({other_gated}/{other_total}) > {OTHER_GATED_ALERT_RATIO:.0%}，"
+                f"分类词表可能失效，需复核/补族")
+    return None
 
 
 async def _lessons_stats_handler(
@@ -64,17 +88,35 @@ async def _lessons_stats_handler(
         repo = EvolutionRepo(conn)
         lines = ["经验库统计：\n"]
         total = 0
+        # 2026-12-15 fix: 原逐 scope `search_by_scope(scope, limit=100)` 再 len()
+        # → office 实 162 只算 100、总计 213 vs 实际 275（少报 62）。改 SQL 聚合（全量精确）。
+        rows = await conn.fetch(
+            "SELECT scope, count(*) AS n, "
+            "count(*) FILTER (WHERE lesson_type = 'success') AS sc, "
+            "count(*) FILTER (WHERE lesson_type = 'failure') AS fc, "
+            "count(*) FILTER (WHERE lesson_type = 'correction') AS cc "
+            "FROM skill_lessons WHERE is_active GROUP BY scope"
+        )
+        by = {r["scope"]: r for r in rows}
         for scope in _SCENES:
-            lessons = await repo.search_by_scope(scope, limit=100)
-            success_count = sum(1 for l in lessons if l.lesson_type == "success")
-            failure_count = sum(1 for l in lessons if l.lesson_type == "failure")
-            correction_count = sum(1 for l in lessons if l.lesson_type == "correction")
-            total += len(lessons)
+            r = by.get(scope)
+            n = int(r["n"]) if r else 0
+            total += n
             lines.append(
-                f"- {scope}: {len(lessons)} 条 "
-                f"(成功 {success_count} / 失败 {failure_count} / 纠正 {correction_count})"
+                f"- {scope}: {n} 条 "
+                f"(成功 {int(r['sc']) if r else 0} / 失败 {int(r['fc']) if r else 0} / "
+                f"纠正 {int(r['cc']) if r else 0})"
             )
         lines.append(f"\n总计: {total} 条")
+        # A6（spec §4.6 / 计划 M7）：other 族中过门二（procedure 非空）比例 > 30% → 告警
+        o = await conn.fetchrow(
+            "SELECT count(*) AS n, "
+            "count(*) FILTER (WHERE procedure <> '[]'::jsonb) AS gated "
+            "FROM skill_lessons WHERE is_active AND family = 'other'")
+        alert = other_family_alert(int(o["n"] or 0), int(o["gated"] or 0))
+        if alert:
+            logger.warning("family_vocab_degraded %s", alert)
+            lines.append(alert)
         return ToolResult(output="\n".join(lines))
     except Exception as e:  # noqa: BLE001
         return ToolResult(output="", error=f"lessons_stats failed: {e}")
