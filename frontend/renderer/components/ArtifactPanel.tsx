@@ -118,6 +118,7 @@ export default function ArtifactPanel({
           minHeight: 28,
           marginBottom: open ? 12 : 12,
           whiteSpace: "nowrap",
+          flexShrink: 0, // 2026-12-21: 顶部控制条不参与压缩
         }}
       >
         <button
@@ -191,7 +192,24 @@ export default function ArtifactPanel({
         /* V1.1 反馈①: 工作区文件并入产物栏, 不占用对话界面 */
         <FilePanel embedded />
       ) : (
-        <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
+        <div
+          data-testid="artifact-list"
+          className="artifact-list-scroll"
+          style={{
+            flex: 1,
+            // 2026-12-21(蒋先生反馈: 产物过多时右侧栏被压扁到看不见文字):
+            // 列表是 column flex 容器, 卡片默认 flex-shrink:1 → 产物多时每张卡片被均摊压扁,
+            // 高度不足 1 行文字 → 看起来"没有字"且不出现滚动条。
+            // 修法: 列表 minHeight:0(允许在 aside 内收缩) + 卡片 flexShrink:0(不被压缩),
+            // 溢出交给 overflowY:auto 滚动; scrollbarGutter:stable 稳定预留 5px 滚动条槽。
+            minHeight: 0,
+            overflowY: "auto",
+            scrollbarGutter: "stable",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
           {artifacts.length === 0 && (
             <div style={{ fontSize: 12, color: "var(--text-tertiary)", textAlign: "center", padding: "24px 0", lineHeight: 1.7 }}>
               暂无产物
@@ -202,6 +220,7 @@ export default function ArtifactPanel({
           {artifacts.map((a) => (
             <div
               key={a.url}
+              data-testid="artifact-card"
               role="button"
               tabIndex={0}
               onClick={() => void handleOpen(a)}
@@ -213,6 +232,7 @@ export default function ArtifactPanel({
               }}
               title="点击用系统默认程序独立打开"
               style={{
+                flexShrink: 0, // 2026-12-21: 产物卡片不得被 column flex 压扁(否则高度<1行字)
                 borderRadius: "var(--radius-sm)",
                 background: "var(--panel-bg)",
                 overflow: "hidden",

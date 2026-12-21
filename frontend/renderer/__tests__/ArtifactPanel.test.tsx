@@ -100,4 +100,26 @@ describe("ArtifactPanel 产物独立打开", () => {
 
     await waitFor(() => expect(openPath).toHaveBeenCalledWith("D:\\PA\\outputs\\a.png"));
   });
+
+  it("产物很多时: 列表可滚动、卡片不被 column flex 压扁(2026-12-21)", () => {
+    // 根因: 列表是 flex column, 卡片默认 flex-shrink:1 → 产物多时每张卡片被均摊压扁,
+    // 高度不足一行文字 → 看不到字且不出滚动条。修法: 列表 min-height:0 + overflow-y:auto;
+    // 卡片 flex-shrink:0。
+    const many = Array.from({ length: 15 }, (_, i) => ({
+      ...ART,
+      url: `${ART.url}${i}`,
+      name: `file_${i}.pptx`,
+    }));
+    const { container } = renderPanel(many);
+    const list = container.querySelector('[data-testid="artifact-list"]') as HTMLElement;
+    expect(list).toBeTruthy();
+    expect(list.className).toContain("artifact-list-scroll");
+    expect(list.style.overflowY).toBe("auto");
+    expect(list.style.minHeight).toMatch(/^0(px)?$/);
+    const cards = container.querySelectorAll('[data-testid="artifact-card"]');
+    expect(cards.length).toBe(15);
+    for (const c of Array.from(cards)) {
+      expect((c as HTMLElement).style.flexShrink).toBe("0");
+    }
+  });
 });

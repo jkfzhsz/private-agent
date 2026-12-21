@@ -926,3 +926,31 @@ body,
   animation-duration: 0.38s;
   animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 2026-12-21(蒋先生反馈: 右侧产物栏产物过多被压扁看不到字, 需要滚动条)
+ * 产物列表专用滚动条: 全局 ::-webkit-scrollbar 仅 5px / thumb 0.25 透明度,
+ * 在玻璃底的浅色面板上几乎不可见 → 这里提高到 6px + 0.45 透明度并显式声明
+ * scrollbar-width/color(Firefox/Chromium 121+ 也生效)。
+ * 布局侧(卡片 flex-shrink:0 + 列表 min-height:0)见 ArtifactPanel.tsx。
+ * ══════════════════════════════════════════════════════════════════════ */
+.artifact-list-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.5) transparent;
+}
+.artifact-list-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.artifact-list-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 10px;
+}
+.artifact-list-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.65);
+}
+[data-theme="dark"] .artifact-list-scroll {
+  scrollbar-color: rgba(148, 163, 184, 0.55) transparent;
+}
+[data-theme="dark"] .artifact-list-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.5);
+}
