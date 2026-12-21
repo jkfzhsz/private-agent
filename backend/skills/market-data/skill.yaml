@@ -1,0 +1,35 @@
+name: market-data
+version: "1.0.0"
+description: "A/H 日频行情库与可续跑取数作业: 港股通持股占比(H股口径)/AH溢价率/A+H行情/央行港元中间价; 本地库只读查询 + 切片取数 + 预算化作业(submit/run/status) + 自动校验"
+scenario: documents
+author: "private-agent"
+created_at: "2026-12-21"
+enabled: true
+display_name: "行情库与批量取数"
+tags: ["行情", "港股通", "AH溢价", "数据", "日频", "作业"]
+
+dependencies:
+  tools:
+    - name: code_execution
+      safety_level_override: elevated
+    - name: file_read
+      safety_level_override: safe
+    - name: file_write
+      safety_level_override: elevated
+
+permissions:
+  allow_file_write: true
+  allow_network: true
+  sandbox_enabled: true
+  max_file_size_mb: 50
+
+knowledge_base:
+  enabled: false
+  auto_retrieve: false
+
+examples:
+  enabled: false
+  max_examples: 0
+  inject_to: frozen_zone
+
+max_frozen_token: 2500

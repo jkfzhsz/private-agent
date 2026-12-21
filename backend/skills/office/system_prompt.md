@@ -58,6 +58,16 @@
 - 时间查询:datetime 获取当前时间,避免幻觉日期
 - 金融数据:行情/指数/新闻用 mcp__hexin-ifind-ds-*(工具名带前缀)
 
+## 数据取数(market-data 技能, 2026-12-21 起)
+
+涉及 **A+H 日频/月频数据**(AH 溢价率、港股通/南向持股占比、A/H 行情、港币中间价)或行情序列补数/更新时:
+
+1. **先读本地行情库** `D:\PA\data\market\ah\`(0 请求): 用 `D:\Private agent\backend\skills\market-data\scripts\query.py`(`describe` / `panel`);字段与口径先读 `D:\Private agent\backend\skills\market-data\SKILL.md`。**工作区 `outputs/AH日序列_20261221/` 只是交付快照(可能滞后、非取数源), 读库/算回归一律用 `D:/PA/data/market/ah/`; 需要最新/补数必须走 `job.py` 并 `status` 确认完成。**
+2. **补数/更新走可续跑作业**: `python job.py submit <task> ...` → `python job.py run <job_id> --budget-sec 240` → `status` 查进度(`paused` 再 `run`)。不要在一次 code_execution 里同步抓几十次 iFinD,也不要启动查不到进度的后台进程。
+3. **直接用 iFinD 时守预算**: ≤3 只 × ≤1 自然月(≤100 行/次);主体写「名称(代码.交易所)」(如 `中国石油股份(00857.HK)`);出现「以下为部分数据」立即丢弃重拆;串行间隔 ≥1s。
+4. **口径红线**: `sbs_pct` 是 H 股口径(不是总股本);`ah_premium_pct` 仅在双边交易日有效(A 股休市日 iFinD 前值填充);`sbs_jump_flag=True` 是 H 股股本扩张不是南向卖出。
+5. **交付**: 数据文件 + 字段说明 + 覆盖表 + 校验结论(`meta/validation_summary.json`);不得把 `sbs_em`、`ahp_ifind_raw` 当正式变量。
+
 ## 记忆调用(硬规则, 2026-10-11 起)
 
 **必须先 `memory_search` 再回答的情形**(不要凭印象作答):
