@@ -112,6 +112,23 @@ context:
     inject_per_turn: true  # [runtime]
     # 方向三: 状态栏注入频率(迭代粒度)。1=每迭代(原行为); 3=每 3 迭代 1 次
     inject_every_iterations: 3  # [runtime]
+  # 2026-12-23 对话形态闸门(Turn Mode Gate):
+  # 设计 docs/next-phase-plan-2026-12-23-turn-mode.md。
+  # 三态 chat/lookup/deliver 只控当轮迭代预算与输出形态提示; 产物落盘由
+  # 独立位 artifact_allowed 控制(默认 False, 仅显式交付/豁免会话/承接继承开启)。
+  # 不隐藏任何工具; 不改 system prompt。enabled=false 完整回退旧行为。
+  turn_mode:
+    enabled: true                # 回滚开关
+    classifier:
+      enabled: false             # P1 打开(轻量分类器, 仅歧义轮调用)
+      shadow: true               # P1 影子期: 只记录不生效
+      model: ""                  # 空 = fallback_chain 首个可用文本模型
+      timeout_sec: 2.0
+      confidence_min: 0.6
+    budgets:
+      chat: 2                    # 直答: 最多 2 迭代
+      lookup: 4                  # 轻操作: 最多 4 迭代
+      deliver: 8                 # 交付: 与现状 max_turns 一致
   # 2026-09-30(A-1 事件风暴治理): 流式增量合流。
   # 推理模型逐 token 返回 reasoning_content; 若逐 chunk 落库+推送会产生
   # 单轮数万条事件(实测 26,723 条 / 峰值 224 条/秒)打满前端渲染线程 ——

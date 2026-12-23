@@ -2169,6 +2169,50 @@ async def _handle_user_message(
             failure_collector = OnlineFailureCollector(
                 ReviewQueueRepo(queue_file=_queue_file)
             )
+            # 2026-12-23 对话形态闸门(P0): 构造 ReactLoop 前判定本轮形态
+            # (docs/next-phase-plan-2026-12-23-turn-mode.md §3)。
+            # 判定失败/开关关闭 → None = 旧行为(零回归)。
+            turn_mode_decision = None
+            try:
+                from private_agent.core import turn_mode as _tm_mod
+
+                if _tm_mod.turn_mode_enabled(cfg):
+                    _room_meta_raw = await conn.fetchval(
+                        "SELECT room_meta FROM sessions WHERE id = $1",
+                        session_id,
+                    )
+                    _has_room_meta = False
+                    if _room_meta_raw:
+                        try:
+                            from private_agent.core import room as _room_core
+
+                            _has_room_meta = bool(
+                                _room_core.parse_room_meta(_room_meta_raw)
+                            )
+                        except Exception:  # noqa: BLE001
+                            _has_room_meta = True
+                    _prev_mode, _prev_art, _prev_found = (
+                        await _tm_mod.load_prev_turn_mode(
+                            conn,
+                            session_id,
+                            resume_turn=resume_from_turn if resume else None,
+                        )
+                    )
+                    turn_mode_decision = _tm_mod.decide_turn_mode(
+                        content,
+                        session_kind=session_kind,
+                        has_room_meta=_has_room_meta,
+                        prev_mode=_prev_mode,
+                        prev_artifact_allowed=_prev_art,
+                        resume=resume,
+                        resume_record_found=_prev_found,
+                    )
+            except Exception:  # noqa: BLE001
+                _logger.warning(
+                    "turn_mode decide failed (legacy behavior)", exc_info=True
+                )
+                turn_mode_decision = None
+            _log_step("turn_mode_resolved")
             loop = ReactLoop(
                 session_id=session_id,
                 context_manager=cm,
@@ -2202,6 +2246,8 @@ async def _handle_user_message(
                 tool_descriptions=await _resolve_harness_tool_descriptions(
                     cfg, session_id, conn
                 ),
+                # 2026-12-23 对话形态闸门(P0)
+                turn_mode=turn_mode_decision,
             )
             # 阶段三批次1(T1.2/T3.1): 同步会话级权限模式 + Skill 权限规则
             await _sync_permission_manager(

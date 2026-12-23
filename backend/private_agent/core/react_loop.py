@@ -41,6 +41,12 @@ from private_agent.core.stream_coalesce import (
     StreamCoalescer,
 )
 from private_agent.core.token_estimator import TokenEstimator
+from private_agent.core.turn_mode import (
+    ARTIFACT_TOOLS,
+    gate_rejection_message,
+    render_mode_block,
+    resolve_budget,
+)
 from private_agent.eval.online_failure_collector import FailureType
 from private_agent.models.base import AllProvidersFailedError, ChatResult, ModelAdapter
 from private_agent.observability.logging import setup_logger
@@ -364,6 +370,9 @@ class ReactLoop:
         tool_descriptions: dict | None = None,
         # 2026-08-16(阶段2 反馈): 迭代上限询问确认超时(默认 30s, 测试传小值)
         limit_confirm_timeout: float = 30.0,
+        # 2026-12-23 对话形态闸门(docs/next-phase-plan-2026-12-23-turn-mode.md):
+        # TurnModeDecision 实例; None = 未启用(旧行为零回归)。
+        turn_mode: Any | None = None,
     ) -> None:
         self._session_id = session_id
         # 0.5.1(2026-08-10 双链架构): vision_adapter 为多模态链, 发图语境
@@ -407,6 +416,15 @@ class ReactLoop:
             limits = (cfg or {}).get("models", {}).get("limits", {}) if cfg else {}
         self._max_iterations = int(
             limits.get("max_turns") or max_iterations
+        )
+        # 2026-12-23 对话形态闸门: 服务商/全局硬上限留底, 每轮按形态收紧。
+        self._base_max_iterations = self._max_iterations
+        self._turn_mode = turn_mode
+        # 无决策(None)= 不拦产物(旧行为); 有决策按 artifact_allowed 判定。
+        self._turn_artifact_allowed = (
+            bool(getattr(turn_mode, "artifact_allowed", False))
+            if turn_mode is not None
+            else True
         )
         self._max_output_tokens = limits.get("max_output_tokens")
         # 方向二: provider 级 context_window(模型能力) → 压缩触发线
@@ -762,6 +780,16 @@ class ReactLoop:
                 self._turn_initialized = True
             self._turn += 1
         self._iteration = 0
+        # 2026-12-23 对话形态闸门: 按当轮形态收紧迭代预算(无决策零回归)。
+        # 每个 run_turn 重新从硬上限派生, auto_execute 多轮各自生效。
+        if self._turn_mode is not None:
+            _tm_budget = resolve_budget(
+                self._cfg, getattr(self._turn_mode, "mode", "lookup")
+            )
+            self._max_iterations = min(self._base_max_iterations, _tm_budget)
+            self._turn_artifact_allowed = bool(
+                getattr(self._turn_mode, "artifact_allowed", False)
+            )
         self._turn_events = []  # Phase 1: 本轮事件收集(反思用)
         # B-1: 新一轮开始复位 compress_now 请求标记(逐轮独立)
         self._compress_now_requested = False
@@ -826,6 +854,28 @@ class ReactLoop:
         # 本项解决"会话中途话题漂移后开场记忆已不相关"的体感迟钝。
         # 默认关闭(memory.recall.per_turn_enabled=false); 失败绝不阻断对话。
         await self._maybe_recall_memories(user_message)
+
+        # 2026-12-23 对话形态闸门: 落 turn_mode 事件(继承/统计用; 不推 WS)。
+        if self._turn_mode is not None:
+            try:
+                if hasattr(self._turn_mode, "payload"):
+                    tm_payload = self._turn_mode.payload(self._max_iterations)
+                else:
+                    tm_payload = {
+                        "mode": getattr(self._turn_mode, "mode", "lookup"),
+                        "artifact_allowed": bool(self._turn_artifact_allowed),
+                        "source": getattr(self._turn_mode, "source", ""),
+                        "budget": self._max_iterations,
+                    }
+                await insert_react_event(
+                    self._conn,
+                    session_id=self._session_id,
+                    turn=self._turn,
+                    event_type="turn_mode",
+                    payload=tm_payload,
+                )
+            except Exception:  # noqa: BLE001
+                self._logger.warning("turn_mode event persist failed")
 
         # thinking event 仅触发一次(首次模型调用后)
         has_emitted_thinking = False
@@ -922,6 +972,36 @@ class ReactLoop:
                     )
                 except Exception:  # noqa: BLE001
                     self._logger.warning("status_bar context_injected audit failed")
+
+            # 2026-12-23 对话形态闸门: 第 1 迭代瞬时注入模式块。
+            # 与状态栏同款: 仅进内存 messages(末尾), 不落 messages 表,
+            # 不改 system prompt / frozen zone, 不破坏 KV 前缀。
+            if self._turn_mode is not None and self._iteration == 1:
+                try:
+                    mode_text = render_mode_block(self._turn_mode)
+                    messages = [*messages, {"role": "user", "content": mode_text}]
+                    try:
+                        await insert_react_event(
+                            self._conn,
+                            session_id=self._session_id,
+                            turn=self._turn,
+                            event_type="context_injected",
+                            payload={
+                                "source": "turn_mode",
+                                "mode": getattr(self._turn_mode, "mode", ""),
+                                "artifact_allowed": bool(
+                                    self._turn_artifact_allowed
+                                ),
+                                "bytes": len(mode_text.encode("utf-8")),
+                                "preview": mode_text[:200],
+                            },
+                        )
+                    except Exception:  # noqa: BLE001
+                        self._logger.warning(
+                            "turn_mode context_injected audit failed"
+                        )
+                except Exception:  # noqa: BLE001
+                    self._logger.warning("turn_mode block render failed")
 
             # 推理增量累积器(完整推理, 供轮末补发/审计) + 事件合流器(A-1)
             reasoning_acc: list[str] = []
@@ -1399,6 +1479,50 @@ class ReactLoop:
                         early_tool_msgs.append({
                             "tool_call_id": tool_call_id,
                             "content": "",
+                            "name": tool_name,
+                            "error": reason,
+                        })
+                        continue
+
+                    # 2026-12-23 对话形态闸门: 产物门(硬闸)。
+                    # 不改变工具可见性 —— schema 照常注入, 仅落盘类工具在
+                    # artifact_allowed=False 的轮次被拒绝并回传 guidance。
+                    if (
+                        self._turn_mode is not None
+                        and not self._turn_artifact_allowed
+                        and tool_name in ARTIFACT_TOOLS
+                    ):
+                        _tm_mode = getattr(self._turn_mode, "mode", "lookup")
+                        reason = "turn_mode_gate: artifact not allowed this turn"
+                        guidance = gate_rejection_message(_tm_mode)
+                        await self._emit_event(
+                            "tool_result",
+                            payload={
+                                "tool_call_id": tool_call_id,
+                                "tool_name": tool_name,
+                                "output": guidance,
+                                "error": reason,
+                            },
+                        )
+                        try:
+                            await insert_react_event(
+                                self._conn,
+                                session_id=self._session_id,
+                                turn=self._turn,
+                                event_type="turn_mode_gate_rejected",
+                                payload={
+                                    "tool_name": tool_name,
+                                    "mode": _tm_mode,
+                                    "artifact_allowed": False,
+                                },
+                            )
+                        except Exception:  # noqa: BLE001
+                            self._logger.warning(
+                                "turn_mode gate event persist failed"
+                            )
+                        early_tool_msgs.append({
+                            "tool_call_id": tool_call_id,
+                            "content": guidance,
                             "name": tool_name,
                             "error": reason,
                         })

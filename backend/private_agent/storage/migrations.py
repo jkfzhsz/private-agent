@@ -50,6 +50,9 @@ async def migrate_react_events_event_type_check(conn: asyncpg.Connection) -> Non
             and "context_injected" in def_text
             # 2026-12-15 M4(spec §2.5): gate_rejected 拒收留痕
             and "gate_rejected" in def_text
+            # 2026-12-23 对话形态闸门: turn_mode / turn_mode_gate_rejected
+            and "turn_mode" in def_text
+            and "turn_mode_gate_rejected" in def_text
         ):
             continue
         # 旧 CHECK, DROP 后 ADD 新 CHECK(20 种, 含子代理可观测事件 + 注入审计)
@@ -68,7 +71,8 @@ async def migrate_react_events_event_type_check(conn: asyncpg.Connection) -> Non
                 'tool_loop_detected',
                 'subagent',
                 'context_injected',
-                'gate_rejected'
+                'gate_rejected',
+                'turn_mode', 'turn_mode_gate_rejected'
             ))
             """
         )

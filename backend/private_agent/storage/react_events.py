@@ -45,6 +45,10 @@ _VALID_EVENT_TYPES = frozenset(
         # **有意持久化**（用于统计门一拒绝率 A2、发现"某族恒被拒"），
         # 与 turn_paused/iteration_limit_reached 这类瞬态事件性质不同，不可 persist=False。
         "gate_rejected",
+        # 2026-12-23 对话形态闸门(P0): 每轮形态判定记录(继承/统计) +
+        # 产物门拦截留痕(artifact_allowed=False 轮拒绝落盘工具)。
+        "turn_mode",
+        "turn_mode_gate_rejected",
     }
 )
 

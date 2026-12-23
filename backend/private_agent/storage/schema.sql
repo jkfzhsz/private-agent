@@ -128,7 +128,9 @@ CREATE TABLE react_events (
         -- 0.5.1 A-1(2026-08-15): 上下文注入审计(context_injected)
         'context_injected',
         -- 2026-12-15 M4(spec §2.5): 三条硬门拒收留痕(有意持久化)
-        'gate_rejected'
+        'gate_rejected',
+        -- 2026-12-23 对话形态闸门: 每轮形态判定 + 产物门拦截留痕
+        'turn_mode', 'turn_mode_gate_rejected'
     )),
     payload     JSONB NOT NULL,
     created_at  TIMESTAMPTZ DEFAULT now()
